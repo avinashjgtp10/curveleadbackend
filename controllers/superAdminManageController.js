@@ -86,7 +86,10 @@ const deleteTenant = async (req, res) => {
       return res.status(409).json({ error: 'This organization still has linked records that block deletion. Suspend it instead.' });
     }
     console.error('Delete tenant error:', error);
-    res.status(500).json({ error: 'Failed to delete organization.' });
+    const message = process.env.NODE_ENV === 'production'
+      ? 'Failed to delete organization.'
+      : `Failed to delete organization: ${error.message}`;
+    res.status(500).json({ error: message });
   }
 };
 
