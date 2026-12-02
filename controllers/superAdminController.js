@@ -281,16 +281,17 @@ const getPaymentHistory = async (req, res) => {
 // Activity Logs
 // ============================================
 
-// GET /api/super-admin/activity-logs?module=&status=&search=
+// GET /api/super-admin/activity-logs?module=&status=&search=&tenant_id=
 const getActivityLogs = async (req, res) => {
   try {
-    const { module, status, search } = req.query;
+    const { module, status, search, tenant_id: tenantId } = req.query;
     const conditions = [];
     const params = [];
     let i = 1;
 
     if (module) { conditions.push(`al.module = $${i}`); params.push(module); i++; }
     if (status) { conditions.push(`al.status = $${i}`); params.push(status); i++; }
+    if (tenantId) { conditions.push(`al.tenant_id = $${i}`); params.push(tenantId); i++; }
     if (search) { conditions.push(`(al.actor_name ILIKE $${i} OR al.action ILIKE $${i} OR t.name ILIKE $${i})`); params.push(`%${search}%`); i++; }
 
     const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
