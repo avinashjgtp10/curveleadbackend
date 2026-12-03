@@ -3,6 +3,7 @@ const followupSummary = require('../services/followupSummary');
 const { transaction } = require('../config/db');
 const { recordFirstResponse } = require('../utils/leadResponse');
 const { getWorkspaceLocale, formatWhen } = require('../utils/workspaceLocale');
+const { withLeadTimezone, followupLead } = require('../utils/leadTimezone');
 
 // GET /api/followups - Get all followups with pagination
 const getFollowups = async (req, res) => {
@@ -39,6 +40,7 @@ const getFollowups = async (req, res) => {
     const [result, countResult] = await Promise.all([
       query(
         `SELECT f.*, l.name as lead_name, l.phone as lead_phone, l.stage as lead_stage,
+                to_jsonb(l)->>'city' AS city, l.location, l.address, to_jsonb(l)->>'state' AS state, to_jsonb(l)->>'country' AS country, to_jsonb(l)->>'timezone' AS timezone,
                 l.assigned_to, lu.name as assigned_to_name, (${followupSummary.active}) AS actionable
          FROM lead_followups f
          JOIN leads l ON f.lead_id = l.id
@@ -51,8 +53,9 @@ const getFollowups = async (req, res) => {
     ]);
 
     const total = parseInt(countResult.rows[0].count);
+    const locale = await getWorkspaceLocale(req.tenantId);
     res.json({
-      followups: result.rows,
+      followups: result.rows.map(r => withLeadTimezone(r, locale, followupLead)),
       pagination: { total, page: parseInt(page), limit: parseInt(limit), pages: Math.ceil(total / limit) },
     });
   } catch (error) { console.error('Get followups error:', error); res.status(500).json({ error: 'Failed.' }); }

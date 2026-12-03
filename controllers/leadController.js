@@ -6,6 +6,7 @@ const { ingestLead, findLeadByPhone } = require('../services/leadIngestion');
 const { normalizePhone, normalizeSource, normalizeLead, statusChangeTitle } = require('../utils/dataQuality');
 const { query, transaction } = require('../config/db');
 const { cleanLeadInput } = require('../utils/leadFieldInput');
+const { withLeadTimezone, followupLead, cleanPlaceInput, formatForLead } = require('../utils/leadTimezone');
 
 // A lead with recorded payments is never hard-deleted (the ledger keeps its rows forever): the database refuses it,
 // and we turn that refusal into a message that says what to do instead.
@@ -161,10 +162,11 @@ const getLeads = async (req, res) => {
     `;
 
     const result = await query(leadsQuery, params);
+    const locale = await getWorkspaceLocale(req.tenantId);
 
     res.json({
       search_mode: searchMode,
-      leads: result.rows.map(r => ({ ...r, attachment_count: parseInt(r.attachment_count), ...computeLeadSla(r) })),
+      leads: result.rows.map(r => withLeadTimezone({ ...r, attachment_count: parseInt(r.attachment_count), ...computeLeadSla(r) }, locale)),
       pagination: {
         total: parseInt(countResult.rows[0].count),
         page: parseInt(page),
@@ -221,7 +223,7 @@ const getLead = async (req, res) => {
     const pendingFollowup = followups.rows.find(f => !f.is_completed) || null;
 
     res.json({
-      lead: { ...result.rows[0], followup_health: computeFollowupHealth(pendingFollowup), ...computeLeadSla(result.rows[0]) },
+      lead: withLeadTimezone({ ...result.rows[0], followup_health: computeFollowupHealth(pendingFollowup), ...computeLeadSla(result.rows[0]) }, await getWorkspaceLocale(req.tenantId)),
       followups: followups.rows,
       activities: activities.rows,
     });
@@ -231,13 +233,27 @@ const getLead = async (req, res) => {
   }
 };
 
+// GET /api/leads/timezone-preview?phone&city&location&address&state&country&timezone
+// What zone a lead with these details would get (used live by the Add/Edit lead forms). Never stores anything.
+const timezonePreview = async (req, res) => {
+  try {
+    const q = req.query;
+    const place = { phone: q.phone, city: q.city, location: q.location, address: q.address, state: q.state, country: q.country, timezone: q.timezone };
+    const err = cleanPlaceInput(place);
+    if (err) return res.status(422).json({ error: err });
+    res.json({ lead_timezone: withLeadTimezone({ ...place }, await getWorkspaceLocale(req.tenantId)).lead_timezone });
+  } catch (e) { console.error(e); res.status(500).json({ error: 'Failed.' }); }
+};
+
 // POST /api/leads
 const createLead = async (req, res) => {
   try {
     const {
       name, phone, email, location, business_name, address, source, source_detail, campaign_id, product,
-      stage, notes, deal_value, expected_close_date, tags, lead_date,
+      stage, notes, deal_value, expected_close_date, tags, lead_date, timezone, state, country,
     } = req.body;
+    const placeError = cleanPlaceInput(req.body);
+    if (placeError) return res.status(422).json({ error: placeError });
 
     // Staff leads are always assigned to themselves
     const assigned_to = req.user.role === 'staff' ? req.user.id : (req.body.assigned_to || null);
@@ -246,6 +262,7 @@ const createLead = async (req, res) => {
 
     const ingestion = await ingestLead(req.tenantId, {
       name, phone, email, location, business_name, address, source, source_detail, product, campaign_id: campaign_id || null,
+      timezone: req.body.timezone, state: req.body.state, country: req.body.country,
       stage: stage || 'new', assigned_to, notes, deal_value: deal_value || 0, expected_close_date, tags, lead_date: lead_date || new Date(),
     }, { actorId: req.user.id, rejectDuplicate: true, phoneOnly: true });
     if (ingestion.duplicate) {
@@ -335,11 +352,19 @@ const updateLead = async (req, res) => {
     if (req.body.name !== undefined) req.body.name = String(req.body.name).normalize('NFKC');
     const inputError = cleanLeadInput(req.body); // blank number/date/id fields from the edit form must not fail the save
     if (inputError) return res.status(422).json({ error: inputError });
+    const placeError = cleanPlaceInput(req.body);
+    if (placeError) return res.status(422).json({ error: placeError });
     const allowedFields = [
       'name', 'phone', 'email', 'location', 'business_name', 'address', 'source', 'source_detail', 'campaign_id', 'product',
       'stage', 'lead_status', 'assigned_to', 'notes', 'deal_value', 'expected_close_date',
       'tags', 'lead_score', 'score_reason', 'lost_reason', 'lead_date', 'advance_received', 'ai_paused',
     ];
+    // timezone/state/country exist only once migration_lead_timezone.sql has run; until then a save must not fail on them.
+    const placeFields = ['timezone', 'state', 'country'].filter(f => f in req.body);
+    if (placeFields.length) {
+      const have = new Set((await query(`SELECT column_name FROM information_schema.columns WHERE table_name = 'leads' AND column_name = ANY($1::text[])`, [placeFields])).rows.map(r => r.column_name));
+      for (const f of placeFields) { if (have.has(f)) allowedFields.push(f); else if (req.body[f] != null) return res.status(409).json({ error: 'Lead timezone fields are not enabled yet. Run migration_lead_timezone.sql.' }); }
+    }
 
     // Fetch current lead to capture prev values for history
     const current = await query(
@@ -475,7 +500,7 @@ const updateLead = async (req, res) => {
       ).catch(() => {});
     }
 
-    res.json({ lead: result.rows[0] });
+    res.json({ lead: withLeadTimezone(result.rows[0], await getWorkspaceLocale(req.tenantId)) });
   } catch (error) {
     console.error('Update lead error:', error);
     res.status(error.status || 500).json({ error: error.status ? error.message : 'Failed.' });
@@ -543,7 +568,8 @@ const addFollowup = async (req, res) => {
     next_followup_at = new Date(next_followup_at).toISOString();
 
     const leadCheck = await query(
-      'SELECT id, name, phone, email, assigned_to FROM leads WHERE id = $1 AND tenant_id = $2',
+      `SELECT id, name, phone, email, assigned_to, location, address, to_jsonb(leads)->>'city' AS city, to_jsonb(leads)->>'state' AS state,
+              to_jsonb(leads)->>'country' AS country, to_jsonb(leads)->>'timezone' AS timezone FROM leads WHERE id = $1 AND tenant_id = $2`,
       [req.params.id, req.tenantId]
     );
     if (leadCheck.rows.length === 0) return res.status(404).json({ error: 'Lead not found.' });
@@ -584,7 +610,7 @@ const addFollowup = async (req, res) => {
     }
 
     const isDemo = (followup_type || '').toLowerCase() === 'demo';
-    const demoTime = formatDateTime(next_followup_at, tenantSettings.timezone || 'Asia/Kolkata');
+    const demoTime = formatForLead(next_followup_at, lead, tenantSettings); // the lead's own time, zone named
 
     await query(
       `INSERT INTO lead_activities (tenant_id, lead_id, activity_type, title, description, created_by, metadata)
@@ -714,7 +740,7 @@ const addNote = async (req, res) => {
       await query(
         `INSERT INTO lead_activities (tenant_id, lead_id, activity_type, title, description, created_by)
          VALUES ($1, $2, 'followup_scheduled', 'Follow-up Scheduled', $3, $4)`,
-        [req.tenantId, req.params.id, `Next follow-up on ${formatWhen(next_followup_at, await getWorkspaceLocale(req.tenantId), { dateStyle: 'medium', timeStyle: 'short', timeZoneName: 'short' })}`, req.user.id]
+        [req.tenantId, req.params.id, `Next follow-up on ${formatForLead(next_followup_at, (await query("SELECT phone, location, address, to_jsonb(leads)->>'city' AS city, to_jsonb(leads)->>'state' AS state, to_jsonb(leads)->>'country' AS country, to_jsonb(leads)->>'timezone' AS timezone FROM leads WHERE id = $1 AND tenant_id = $2", [req.params.id, req.tenantId])).rows[0] || {}, await getWorkspaceLocale(req.tenantId))}`, req.user.id]
       );
     }
 
@@ -857,6 +883,7 @@ const getTodayFollowups = async (req, res) => {
 
     const result = await query(
       `SELECT f.*, l.name as lead_name, l.phone as lead_phone, l.stage as lead_stage,
+              to_jsonb(l)->>'city' AS city, l.location, l.address, to_jsonb(l)->>'state' AS state, to_jsonb(l)->>'country' AS country, to_jsonb(l)->>'timezone' AS timezone,
               u.name as assigned_to_name
        FROM lead_followups f
        JOIN leads l ON f.lead_id = l.id
@@ -867,7 +894,8 @@ const getTodayFollowups = async (req, res) => {
       params
     );
 
-    res.json({ followups: result.rows });
+    const locale = await getWorkspaceLocale(req.tenantId);
+    res.json({ followups: result.rows.map(f => withLeadTimezone(f, locale, followupLead)) });
   } catch (error) {
     console.error('Today followups error:', error);
     res.status(500).json({ error: 'Failed to fetch follow-ups.' });
@@ -1329,4 +1357,4 @@ const exportLeads = async (req, res) => {
   } catch(error) {console.error('Export leads:',error.message);res.status(500).json({error:'Export failed.'});}
 };
 
-module.exports = { getLeads, getLead, createLead, checkDuplicatePhone, updateLead, deleteLead, addNote, addFollowup, getStages, getTodayFollowups, bulkUpdate, bulkDelete, getDuplicateLeads, mergeDuplicateLeads, importLeads, getImportTemplate, getLeadStats, exportLeads, logCallClick, markContacted };
+module.exports = { timezonePreview, getLeads, getLead, createLead, checkDuplicatePhone, updateLead, deleteLead, addNote, addFollowup, getStages, getTodayFollowups, bulkUpdate, bulkDelete, getDuplicateLeads, mergeDuplicateLeads, importLeads, getImportTemplate, getLeadStats, exportLeads, logCallClick, markContacted };
