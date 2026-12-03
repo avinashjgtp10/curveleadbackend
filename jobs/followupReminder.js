@@ -1,6 +1,6 @@
 const { query } = require('../config/db');
 const { createNotification } = require('../controllers/notificationController');
-const { localeFromSettings, formatWhen } = require('../utils/workspaceLocale');
+const { formatForLead } = require('../utils/leadTimezone');
 
 const runFollowupReminder = async () => {
   try {
@@ -13,7 +13,8 @@ const runFollowupReminder = async () => {
         f.lead_id,
         f.followup_type,
         f.next_followup_at,
-        l.name AS lead_name,
+        l.name AS lead_name, l.phone AS lead_phone, l.location AS lead_location, l.address AS lead_address,
+        to_jsonb(l) ->> 'city' AS lead_city, to_jsonb(l) ->> 'state' AS lead_state, to_jsonb(l) ->> 'country' AS lead_country, to_jsonb(l) ->> 'timezone' AS lead_timezone,
         COALESCE(l.assigned_to, f.created_by) AS notify_user_id,
         t.settings AS tenant_settings
       FROM lead_followups f
@@ -41,9 +42,10 @@ const runFollowupReminder = async () => {
       const title   = isOverdue
         ? `${label} overdue — ${f.lead_name}`
         : `${label} due soon — ${f.lead_name}`;
-      const message = formatWhen(f.next_followup_at, localeFromSettings(f.tenant_settings || {}), {
-        dateStyle: 'medium', timeStyle: 'short', timeZoneName: 'short',
-      });
+      // Shown in the lead's own time (their zone named), not the workspace's.
+      const message = formatForLead(f.next_followup_at,
+        { phone: f.lead_phone, location: f.lead_location, address: f.lead_address, city: f.lead_city, state: f.lead_state, country: f.lead_country, timezone: f.lead_timezone },
+        f.tenant_settings || {});
 
       await createNotification(
         f.tenant_id,

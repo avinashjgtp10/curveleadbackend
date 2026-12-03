@@ -1,4 +1,6 @@
 const { query } = require('../config/db');
+const { withLeadTimezone } = require('../utils/leadTimezone');
+const { getWorkspaceLocale } = require('../utils/workspaceLocale');
 const { services } = require('../services/voiceCalling');
 const { describeError, where } = require('../services/voiceCalling/errors');
 const { computeVoiceEnabled, validateVoiceConfig, voiceUnavailable } = require('../services/voiceCalling/config');
@@ -59,9 +61,22 @@ exports.hangup = handle(async (req, res) => {
   res.json(await services().calls.hangup({ user: req.user, tenantId: req.tenantId, callId: req.params.id }));
 });
 
+// Each call carries the lead's own timezone so call logs read in the lead's local time. One query for all leads in the page.
+const withCallLeadTimezones = async (tenantId, calls) => {
+  const ids = [...new Set(calls.map(c => c.lead_id).filter(Boolean))];
+  if (!ids.length) return calls;
+  const [leads, locale] = await Promise.all([
+    query(`SELECT id, phone, name, location, address, to_jsonb(leads)->>'city' AS city, to_jsonb(leads)->>'state' AS state, to_jsonb(leads)->>'country' AS country, to_jsonb(leads)->>'timezone' AS timezone
+           FROM leads WHERE tenant_id=$1 AND id = ANY($2::uuid[])`, [tenantId, ids]),
+    getWorkspaceLocale(tenantId),
+  ]);
+  const byId = new Map(leads.rows.map(l => [l.id, l]));
+  return calls.map(c => ({ ...c, lead_name: byId.get(c.lead_id)?.name || null, lead_timezone: withLeadTimezone(byId.get(c.lead_id) || { phone: c.to_number }, locale).lead_timezone }));
+};
+
 exports.listCalls = handle(async (req, res) => {
   const limit = parseInt(req.query.limit, 10) || 50; const offset = parseInt(req.query.offset, 10) || 0;
-  res.json(serialize(await services().calls.list({ user: req.user, tenantId: req.tenantId, limit, offset, leadId: req.query.leadId })));
+  res.json(serialize(await withCallLeadTimezones(req.tenantId, await services().calls.list({ user: req.user, tenantId: req.tenantId, limit, offset, leadId: req.query.leadId }))));
 });
 
 exports.getCall = handle(async (req, res) => {
