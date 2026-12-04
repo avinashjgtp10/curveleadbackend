@@ -533,6 +533,19 @@ const markContacted = async (req, res) => {
 // POST /api/leads/:id/note - Add note/activity
 const { validAppointmentDate, formatDateTime } = require('../utils/dateTime');
 
+// Tells the lead's assignee (a push, via the dispatcher) that a follow-up was booked. Not sent to the person who booked
+// it: their own phone already shows "Follow-up scheduled", so a second alert would only be a duplicate. It used to be
+// saved as a 'followup_due' "Follow-up Reminder", which read as if the follow-up were due right now.
+const notifyFollowupScheduled = async (tenantId, lead, actorId, whenIso, timezone) => {
+  if (!lead || !lead.assigned_to || lead.assigned_to === actorId) return;
+  let when = '';
+  try { when = formatDateTime(whenIso, timezone || 'Asia/Kolkata'); } catch { /* the title alone is enough */ }
+  await createNotification(
+    tenantId, lead.assigned_to, `Follow-up scheduled - ${lead.name}`, when || `Follow up with ${lead.name}`,
+    'followup_scheduled', 'lead', lead.id
+  );
+};
+
 const addFollowup = async (req, res) => {
   try {
     let { notes, followup_type, outcome, next_followup_at, whatsapp_log, meeting_url } = req.body;
@@ -575,13 +588,7 @@ const addFollowup = async (req, res) => {
       );
     }
 
-    if (lead.assigned_to) {
-      await query(
-        `INSERT INTO notifications (tenant_id, user_id, title, message, type, reference_type, reference_id)
-         VALUES ($1, $2, $3, $4, 'followup_due', 'lead', $5)`,
-        [req.tenantId, lead.assigned_to, 'Follow-up Reminder', `Follow up with ${lead.name}`, req.params.id]
-      ).catch(() => {});
-    }
+    await notifyFollowupScheduled(req.tenantId, lead, req.user.id, next_followup_at, tenantSettings.timezone);
 
     const isDemo = (followup_type || '').toLowerCase() === 'demo';
     const demoTime = formatDateTime(next_followup_at, tenantSettings.timezone || 'Asia/Kolkata');
@@ -681,13 +688,8 @@ const addNote = async (req, res) => {
     // Create notification for next follow-up
     if (next_followup_at) {
       const lead = (await query('SELECT name, assigned_to FROM leads WHERE id = $1', [req.params.id])).rows[0];
-      if (lead.assigned_to) {
-        await query(
-          `INSERT INTO notifications (tenant_id, user_id, title, message, type, reference_type, reference_id)
-           VALUES ($1, $2, $3, $4, 'followup_due', 'lead', $5)`,
-          [req.tenantId, lead.assigned_to, 'Follow-up Reminder', `Follow up with ${lead.name}`, req.params.id]
-        );
-      }
+      const tz = (await query('SELECT settings FROM tenants WHERE id = $1', [req.tenantId]).catch(() => ({ rows: [] }))).rows[0]?.settings?.timezone;
+      await notifyFollowupScheduled(req.tenantId, { id: req.params.id, ...lead }, req.user.id, next_followup_at, tz);
     }
 
     // Log activity

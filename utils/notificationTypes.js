@@ -31,7 +31,7 @@ const NOTIFICATION_GROUPS = [
     key: 'followups',
     label: 'Follow-up & demo reminders',
     description: 'A follow-up or demo is due soon, overdue, or was never scheduled.',
-    types: ['followup_due', 'demo_due', 'no_followup_scheduled', 'escalation'],
+    types: ['followup_due', 'followup_scheduled', 'demo_due', 'no_followup_scheduled', 'escalation'],
   },
   {
     key: 'ai_handoff',
