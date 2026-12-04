@@ -22,9 +22,78 @@ const expoHeaders = () => {
   return headers;
 };
 
-const sendToExpo = async (messages) => {
+// Expo refuses a request whose tokens belong to different Expo projects (e.g. an old and a new project) with
+// PUSH_TOO_MANY_EXPERIENCE_IDS and lists the tokens per project. A token does not say which project it belongs to,
+// so the project is learned from that answer and remembered here (in memory only - nothing is stored or deleted).
+const projectByToken = new Map(); // token -> Expo project id
+const MAX_REMEMBERED_TOKENS = 50000;
+const UNKNOWN_PROJECT = '(unknown)';
+
+const expoErrorOf = (error) => {
+  const first = error.response?.data?.errors?.[0] || {};
+  return { status: error.response?.status, code: first.code, message: first.message || error.message, details: first.details };
+};
+
+const requestFailedTicket = (info, projects) => ({
+  status: 'error',
+  requestFailed: true,
+  message: info.message,
+  details: { error: info.code || 'RequestFailed', httpStatus: info.status, projects },
+});
+
+const postToExpo = async (messages) => {
   const response = await axios.post(EXPO_PUSH_URL, messages, { timeout: 30000, headers: expoHeaders() });
   return response.data?.data || [];
+};
+
+/**
+ * Sends one batch and returns one ticket per message, in order. Never throws and never lets one project's failure
+ * affect another: a request-level failure becomes an error ticket (requestFailed: true) for just those messages.
+ */
+const sendBatch = async (messages, { split = true } = {}) => {
+  try {
+    return await postToExpo(messages);
+  } catch (error) {
+    const info = expoErrorOf(error);
+    const groups = info.code === 'PUSH_TOO_MANY_EXPERIENCE_IDS' && split && info.details && typeof info.details === 'object' ? info.details : null;
+    if (!groups) {
+      console.error(`Push request failed (HTTP ${info.status || 'n/a'}, ${info.code || 'no code'}) for ${messages.length} message(s): ${info.message}`);
+      return messages.map(() => requestFailedTicket(info));
+    }
+    // Remember which project each token belongs to, then send every project on its own.
+    for (const [project, tokens] of Object.entries(groups)) {
+      if (!Array.isArray(tokens)) continue;
+      for (const token of tokens) {
+        if (projectByToken.size < MAX_REMEMBERED_TOKENS || projectByToken.has(token)) projectByToken.set(token, project);
+      }
+    }
+    console.warn(`Push batch mixed Expo projects (${Object.keys(groups).join(', ')}); resending one request per project.`);
+    return sendGrouped(messages, false);
+  }
+};
+
+/** Splits messages by (known) Expo project and sends each group separately; returns tickets aligned with `messages`. */
+const sendGrouped = async (messages, allowSplit = true) => {
+  const byProject = new Map(); // project -> [indexes]
+  messages.forEach((message, index) => {
+    const project = projectByToken.get(message.to) || UNKNOWN_PROJECT;
+    if (!byProject.has(project)) byProject.set(project, []);
+    byProject.get(project).push(index);
+  });
+  const tickets = new Array(messages.length);
+  for (const [project, indexes] of byProject) {
+    for (let start = 0; start < indexes.length; start += EXPO_CHUNK) {
+      const slice = indexes.slice(start, start + EXPO_CHUNK);
+      const result = await sendBatch(slice.map((i) => messages[i]), { split: allowSplit && project === UNKNOWN_PROJECT });
+      slice.forEach((messageIndex, k) => {
+        const ticket = result[k];
+        tickets[messageIndex] = ticket
+          ? (ticket.requestFailed ? { ...ticket, details: { ...ticket.details, projects: [project] } } : ticket)
+          : { status: 'error', requestFailed: true, message: 'Expo returned no ticket for this message', details: { error: 'MissingTicket', projects: [project] } };
+      });
+    }
+  }
+  return tickets;
 };
 
 // Tickets Expo accepted, waiting for their receipt. Kept in memory: after a server restart the pending ones are
@@ -64,11 +133,12 @@ const checkPendingReceipts = async () => {
         if (receipt.status === 'ok') continue;
         failed += 1;
         const code = receipt.details?.error || 'unknown';
-        console.error(`Push delivery failed (${code}) for notification ${entry.notificationId}, token ${entry.token.slice(0, 24)}...: ${receipt.message || ''} ${RECEIPT_ERROR_HINTS[code] ? `-> ${RECEIPT_ERROR_HINTS[code]}` : ''}`.trim());
+        console.error(`Push delivery failed (${code}) for notification ${entry.notificationId}, token ${entry.token.slice(0, 24)}...${entry.project ? ` [project ${entry.project}]` : ''}: ${receipt.message || ''} ${RECEIPT_ERROR_HINTS[code] ? `-> ${RECEIPT_ERROR_HINTS[code]}` : ''}`.trim());
         if (code === 'DeviceNotRegistered') deadTokens.push(entry.token);
       }
     } catch (error) {
-      console.error('Push receipt check failed (will retry):', error.response?.data?.errors?.[0]?.message || error.message);
+      const info = expoErrorOf(error);
+      console.error(`Push receipt check failed (HTTP ${info.status || 'n/a'}, ${info.code || 'no code'}; will retry): ${info.message}`);
     }
   }
   // Drop the finished ones and the ones Expo never answered for.
@@ -160,29 +230,32 @@ const dispatchPendingPushes = async () => {
 
   let sent = 0;
   const deadTokens = [];
-  const retryIds = new Set();
-  for (let start = 0; start < messages.length; start += EXPO_CHUNK) {
-    const batch = messages.slice(start, start + EXPO_CHUNK);
-    try {
-      const tickets = await sendToExpo(batch);
-      batch.forEach((message, index) => {
-        const ticket = tickets[index];
-        if (ticket?.status === 'ok') {
-          sent += 1;
-          if (ticket.id && pendingReceipts.length < MAX_PENDING_RECEIPTS) {
-            pendingReceipts.push({ id: ticket.id, token: message.to, notificationId: messageNotificationIds[start + index], at: Date.now() });
-          }
-        } else if (ticket?.details?.error === 'DeviceNotRegistered') deadTokens.push(message.to);
-        else if (ticket?.status === 'error') console.error('Push rejected:', ticket.message || ticket.details?.error);
-      });
-    } catch (error) {
-      // Expo couldn't be reached at all: put these notifications back so the next tick tries again
-      // (they stop being retried once they are older than MAX_AGE_MINUTES).
-      console.error('Push send failed:', error.response?.data?.errors?.[0]?.message || error.message);
-      for (const id of messageNotificationIds.slice(start, start + EXPO_CHUNK)) retryIds.add(id);
+  const deliveredIds = new Set(); // notifications that reached at least one phone
+  const failedIds = new Set(); // notifications with a request-level failure (Expo unreachable / batch rejected)
+  const tickets = await sendGrouped(messages);
+  messages.forEach((message, index) => {
+    const ticket = tickets[index];
+    const notificationId = messageNotificationIds[index];
+    const tokenLabel = `${String(message.to).slice(0, 24)}...`;
+    if (ticket?.status === 'ok') {
+      sent += 1;
+      deliveredIds.add(notificationId);
+      if (ticket.id && pendingReceipts.length < MAX_PENDING_RECEIPTS) {
+        pendingReceipts.push({ id: ticket.id, token: message.to, notificationId, project: projectByToken.get(message.to), at: Date.now() });
+      }
+    } else if (ticket?.requestFailed) {
+      failedIds.add(notificationId);
+    } else if (ticket?.details?.error === 'DeviceNotRegistered') {
+      deadTokens.push(message.to);
+    } else {
+      const code = ticket?.details?.error || 'unknown';
+      console.error(`Push rejected (${code}) for notification ${notificationId}, token ${tokenLabel}${projectByToken.get(message.to) ? ` [project ${projectByToken.get(message.to)}]` : ''}: ${ticket?.message || 'no ticket returned'} ${RECEIPT_ERROR_HINTS[code] ? `-> ${RECEIPT_ERROR_HINTS[code]}` : ''}`.trim());
     }
-  }
-  if (retryIds.size) await query('UPDATE notifications SET pushed_at = NULL WHERE id = ANY($1::uuid[])', [[...retryIds]]).catch(() => {});
+  });
+  // Put back only notifications that reached nobody, so the next tick retries them (they stop being retried after
+  // MAX_AGE_MINUTES). One that already reached some phones is not repeated - that would double-notify those phones.
+  const retryIds = [...failedIds].filter((id) => !deliveredIds.has(id));
+  if (retryIds.length) await query('UPDATE notifications SET pushed_at = NULL WHERE id = ANY($1::uuid[])', [retryIds]).catch(() => {});
 
   // The phone uninstalled the app or turned notifications off for good - stop sending to that token.
   if (deadTokens.length) await query('DELETE FROM push_tokens WHERE token = ANY($1::text[])', [deadTokens]).catch(() => {});
@@ -211,4 +284,4 @@ const runPushDispatcher = async () => {
   await checkPendingReceipts().catch((error) => console.error('Push receipt error:', error.message));
 };
 
-module.exports = { dispatchPendingPushes, runPushDispatcher, checkPendingReceipts, isExpoToken, _pendingReceipts: pendingReceipts };
+module.exports = { sendGrouped, _projectByToken: projectByToken, dispatchPendingPushes, runPushDispatcher, checkPendingReceipts, isExpoToken, _pendingReceipts: pendingReceipts };
