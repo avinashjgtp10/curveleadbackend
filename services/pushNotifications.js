@@ -16,6 +16,9 @@ const BATCH_SIZE = 100;
 
 const isExpoToken = (token) => typeof token === 'string' && /^Expo(nent)?PushToken\[[^\]]+\]$/.test(token);
 
+// Expo's messages often quote the whole push token ("ExponentPushToken[...]" is not a valid...). A token is a delivery address, so it never goes in the logs.
+const redact = (text) => String(text || '').replace(/Expo(nent)?PushToken\[[^\]]*\]/g, '[token]');
+
 const expoHeaders = () => {
   const headers = { 'Content-Type': 'application/json', Accept: 'application/json' };
   if (process.env.EXPO_ACCESS_TOKEN) headers.Authorization = `Bearer ${process.env.EXPO_ACCESS_TOKEN}`;
@@ -57,7 +60,7 @@ const sendBatch = async (messages, { split = true } = {}) => {
     const info = expoErrorOf(error);
     const groups = info.code === 'PUSH_TOO_MANY_EXPERIENCE_IDS' && split && info.details && typeof info.details === 'object' ? info.details : null;
     if (!groups) {
-      console.error(`Push request failed (HTTP ${info.status || 'n/a'}, ${info.code || 'no code'}) for ${messages.length} message(s): ${info.message}`);
+      console.error(`Push request failed (HTTP ${info.status || 'n/a'}, ${info.code || 'no code'}) for ${messages.length} message(s): ${redact(info.message)}`);
       return messages.map(() => requestFailedTicket(info));
     }
     // Remember which project each token belongs to, then send every project on its own.
@@ -133,12 +136,12 @@ const checkPendingReceipts = async () => {
         if (receipt.status === 'ok') continue;
         failed += 1;
         const code = receipt.details?.error || 'unknown';
-        console.error(`Push delivery failed (${code}) for notification ${entry.notificationId}, token ${entry.token.slice(0, 24)}...${entry.project ? ` [project ${entry.project}]` : ''}: ${receipt.message || ''} ${RECEIPT_ERROR_HINTS[code] ? `-> ${RECEIPT_ERROR_HINTS[code]}` : ''}`.trim());
+        console.error(`Push delivery failed (${code}) for notification ${entry.notificationId}, token ${entry.token.slice(0, 24)}...${entry.project ? ` [project ${entry.project}]` : ''}: ${redact(receipt.message)} ${RECEIPT_ERROR_HINTS[code] ? `-> ${RECEIPT_ERROR_HINTS[code]}` : ''}`.trim());
         if (code === 'DeviceNotRegistered') deadTokens.push(entry.token);
       }
     } catch (error) {
       const info = expoErrorOf(error);
-      console.error(`Push receipt check failed (HTTP ${info.status || 'n/a'}, ${info.code || 'no code'}; will retry): ${info.message}`);
+      console.error(`Push receipt check failed (HTTP ${info.status || 'n/a'}, ${info.code || 'no code'}; will retry): ${redact(info.message)}`);
     }
   }
   // Drop the finished ones and the ones Expo never answered for.
@@ -180,12 +183,17 @@ const dispatchPendingPushes = async () => {
   )).rows;
   const unreadByUser = new Map(unreadRows.map((row) => [row.user_id, row.unread]));
   const tokenRows = (await query('SELECT token, user_id FROM push_tokens WHERE user_id = ANY($1::uuid[])', [userIds])).rows;
-  if (!tokenRows.length) return 0;
   const tokensByUser = new Map();
   for (const row of tokenRows) {
     if (!isExpoToken(row.token)) continue;
     if (!tokensByUser.has(row.user_id)) tokensByUser.set(row.user_id, []);
     tokensByUser.get(row.user_id).push(row.token);
+  }
+  // The rows were already claimed above, so a user with no registered phone loses these pushes for good - say so, because
+  // otherwise "nothing arrives" leaves no trace in the logs at all.
+  const noPhone = claimed.rows.filter((row) => !(tokensByUser.get(row.user_id) || []).length);
+  if (noPhone.length) {
+    console.warn(`Push skipped: ${noPhone.length} notification(s) [${[...new Set(noPhone.map((r) => r.type))].join(', ')}] belong to user(s) with no push token registered (${[...new Set(noPhone.map((r) => r.user_id))].join(', ')}).`);
   }
 
   const leadIds = [...new Set(claimed.rows.filter((row) => row.reference_type === 'lead' && row.reference_id).map((row) => row.reference_id))];
@@ -201,12 +209,14 @@ const dispatchPendingPushes = async () => {
   }
 
   const messages = [];
+  const skipped = []; // notifications deliberately not pushed (type:reason), logged below
   const messageNotificationIds = []; // same order as `messages`, so a failed batch can be put back in the queue
   for (const row of claimed.rows) {
     const lead = row.reference_type === 'lead' ? leads.get(row.reference_id) : null;
     const userSettings = settingsByUser.get(row.user_id);
-    if (!isNotificationEnabled(userSettings, row.type)) continue;
-    if (lead && lead.is_lost && shouldSkipForLostLead(userSettings, row.type)) continue;
+    if (!(tokensByUser.get(row.user_id) || []).length) continue; // already reported above
+    if (!isNotificationEnabled(userSettings, row.type)) { skipped.push(`${row.type}:switched-off`); continue; }
+    if (lead && lead.is_lost && shouldSkipForLostLead(userSettings, row.type)) { skipped.push(`${row.type}:lost-lead`); continue; }
     const data = {
       notification_id: row.id,
       type: row.type,
@@ -226,6 +236,7 @@ const dispatchPendingPushes = async () => {
       });
     }
   }
+  if (skipped.length) console.log(`Push not sent for ${skipped.length} notification(s) because of the user's settings: ${skipped.join(', ')}`);
   if (!messages.length) return 0;
 
   let sent = 0;
@@ -247,9 +258,10 @@ const dispatchPendingPushes = async () => {
       failedIds.add(notificationId);
     } else if (ticket?.details?.error === 'DeviceNotRegistered') {
       deadTokens.push(message.to);
+      console.warn(`Push token removed (Expo: DeviceNotRegistered) for notification ${notificationId}, token ${tokenLabel}: ${redact(ticket.message)} The app registers it again the next time it is opened.`);
     } else {
       const code = ticket?.details?.error || 'unknown';
-      console.error(`Push rejected (${code}) for notification ${notificationId}, token ${tokenLabel}${projectByToken.get(message.to) ? ` [project ${projectByToken.get(message.to)}]` : ''}: ${ticket?.message || 'no ticket returned'} ${RECEIPT_ERROR_HINTS[code] ? `-> ${RECEIPT_ERROR_HINTS[code]}` : ''}`.trim());
+      console.error(`Push rejected (${code}) for notification ${notificationId}, token ${tokenLabel}${projectByToken.get(message.to) ? ` [project ${projectByToken.get(message.to)}]` : ''}: ${redact(ticket?.message) || 'no ticket returned'} ${RECEIPT_ERROR_HINTS[code] ? `-> ${RECEIPT_ERROR_HINTS[code]}` : ''}`.trim());
     }
   });
   // Put back only notifications that reached nobody, so the next tick retries them (they stop being retried after
@@ -257,6 +269,7 @@ const dispatchPendingPushes = async () => {
   const retryIds = [...failedIds].filter((id) => !deliveredIds.has(id));
   if (retryIds.length) await query('UPDATE notifications SET pushed_at = NULL WHERE id = ANY($1::uuid[])', [retryIds]).catch(() => {});
 
+  console.log(`Push dispatch: ${claimed.rows.length} notification(s) claimed, ${messages.length} message(s) sent to Expo, ${sent} accepted.`);
   // The phone uninstalled the app or turned notifications off for good - stop sending to that token.
   if (deadTokens.length) await query('DELETE FROM push_tokens WHERE token = ANY($1::text[])', [deadTokens]).catch(() => {});
   return sent;
