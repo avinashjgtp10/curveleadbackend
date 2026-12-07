@@ -149,7 +149,31 @@ const unregisterPushToken = async (req, res) => {
   } catch (error) { console.error('Unregister push token error:', error); res.status(500).json({ error: 'Could not remove the push token.' }); }
 };
 
+// POST /api/notifications/push-test - sends one real push to this user's own phone(s) after delay_seconds (0-120), so the
+// app can be closed first. Only ever targets the signed-in user's tokens.
+const startPushTestHandler = async (req, res) => {
+  try {
+    const { startPushTest } = require('../services/pushNotifications');
+    res.json(await startPushTest(req.user.id, req.body && req.body.delay_seconds));
+  } catch (error) {
+    console.error('Start push test error:', error.code, error.message);
+    if (isSchemaError(error)) console.error(`MIGRATION_PENDING: run ${migrationFor(error) || 'models/migration_push_notifications.sql'}`);
+    res.status(500).json({ error: 'Could not start the push test.' });
+  }
+};
+
+// GET /api/notifications/push-test/:id - stage-by-stage result of a test started above (kept for one hour).
+const getPushTestHandler = async (req, res) => {
+  try {
+    const { getPushTest } = require('../services/pushNotifications');
+    const result = await getPushTest(req.user.id, req.params.id);
+    if (!result) return res.status(404).json({ error: 'That test was not found or has expired.' });
+    res.json(result);
+  } catch (error) { console.error('Get push test error:', error.message); res.status(500).json({ error: 'Could not read the push test.' }); }
+};
+
 module.exports = {
+  startPushTestHandler, getPushTestHandler,
   registerPushToken, unregisterPushToken,
   getNotifications, markAsRead, markAllAsRead, markVisibleAsRead, getUnreadCount, getNotificationGroups,
   createNotification, notifyNewLeadToAdmins,

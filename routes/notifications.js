@@ -1,6 +1,6 @@
 const express = require('express');
 const router = express.Router();
-const { getNotifications, markAsRead, markAllAsRead, getUnreadCount, getNotificationGroups, registerPushToken, unregisterPushToken } = require('../controllers/notificationController');
+const { getNotifications, markAsRead, markAllAsRead, getUnreadCount, getNotificationGroups, registerPushToken, unregisterPushToken, startPushTestHandler, getPushTestHandler } = require('../controllers/notificationController');
 const { authenticate } = require('../middleware/auth');
 const { tenantContext } = require('../middleware/tenant');
 
@@ -10,6 +10,8 @@ router.delete('/push-tokens', unregisterPushToken);
 router.use(authenticate, tenantContext);
 
 router.post('/push-tokens', registerPushToken);
+router.post('/push-test', startPushTestHandler);
+router.get('/push-test/:id', getPushTestHandler);
 
 router.get('/', getNotifications);
 router.get('/count', getUnreadCount);

@@ -83,6 +83,21 @@ const updateFollowup = async (req, res) => {
     );
     if (result.rows.length === 0) return res.status(404).json({ error: 'Followup not found.' });
 
+    // A new time was set (rescheduled): tell the lead's owner, unless they are the one who did it. Created through
+    // createNotification so their Notification Settings apply; the push dispatcher then sends it to their phone.
+    if (req.body.next_followup_at) {
+      try {
+        const f = result.rows[0];
+        const lead = (await query('SELECT name, assigned_to FROM leads WHERE id = $1 AND tenant_id = $2', [f.lead_id, req.tenantId])).rows[0];
+        if (lead && lead.assigned_to && lead.assigned_to !== req.user.id) {
+          const when = formatWhen(f.next_followup_at, await getWorkspaceLocale(req.tenantId), { dateStyle: 'medium', timeStyle: 'short', timeZoneName: 'short' });
+          require('./notificationController').createNotification(
+            req.tenantId, lead.assigned_to, `Follow-up rescheduled - ${lead.name}`, `Now scheduled for ${when}`, 'followup_due', 'lead', f.lead_id
+          ).catch(() => {});
+        }
+      } catch (notifyError) { console.error('Reschedule notification error:', notifyError.message); }
+    }
+
     res.json({ followup: result.rows[0] });
   } catch (error) { console.error('Update followup error:', error); res.status(500).json({ error: 'Failed.' }); }
 };

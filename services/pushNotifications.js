@@ -110,7 +110,6 @@ const dispatchPendingPushes = async () => {
   )).rows;
   const unreadByUser = new Map(unreadRows.map((row) => [row.user_id, row.unread]));
   const tokenRows = (await query('SELECT token, user_id FROM push_tokens WHERE user_id = ANY($1::uuid[])', [userIds])).rows;
-  if (!tokenRows.length) return 0;
   const tokensByUser = new Map();
   for (const row of tokenRows) {
     if (!isExpoToken(row.token)) continue;
@@ -132,11 +131,19 @@ const dispatchPendingPushes = async () => {
 
   const messages = [];
   const messageNotificationIds = []; // same order as `messages`, so a failed batch can be put back in the queue
+  // A notification stays "pushed" only once Expo accepted it for at least one phone. Everything else (no token yet,
+  // Expo unreachable, ticket rejected for a temporary reason) is released below and retried on the next tick, until
+  // it is older than MAX_AGE_MINUTES.
+  const deliveredIds = new Set();
+  const attemptedIds = new Set();
+  const noTokenIds = new Set();
   for (const row of claimed.rows) {
     const lead = row.reference_type === 'lead' ? leads.get(row.reference_id) : null;
     const userSettings = settingsByUser.get(row.user_id);
     if (!isNotificationEnabled(userSettings, row.type)) continue;
     if (lead && lead.is_lost && shouldSkipForLostLead(userSettings, row.type)) continue;
+    if (!(tokensByUser.get(row.user_id) || []).length) { noTokenIds.add(row.id); continue; }
+    attemptedIds.add(row.id);
     const data = {
       notification_id: row.id,
       type: row.type,
@@ -156,33 +163,37 @@ const dispatchPendingPushes = async () => {
       });
     }
   }
-  if (!messages.length) return 0;
-
   let sent = 0;
   const deadTokens = [];
-  const retryIds = new Set();
   for (let start = 0; start < messages.length; start += EXPO_CHUNK) {
     const batch = messages.slice(start, start + EXPO_CHUNK);
     try {
       const tickets = await sendToExpo(batch);
       batch.forEach((message, index) => {
         const ticket = tickets[index];
+        const notificationId = messageNotificationIds[start + index];
         if (ticket?.status === 'ok') {
           sent += 1;
+          deliveredIds.add(notificationId);
           if (ticket.id && pendingReceipts.length < MAX_PENDING_RECEIPTS) {
-            pendingReceipts.push({ id: ticket.id, token: message.to, notificationId: messageNotificationIds[start + index], at: Date.now() });
+            pendingReceipts.push({ id: ticket.id, token: message.to, notificationId, at: Date.now() });
           }
-        } else if (ticket?.details?.error === 'DeviceNotRegistered') deadTokens.push(message.to);
-        else if (ticket?.status === 'error') console.error('Push rejected:', ticket.message || ticket.details?.error);
+        } else if (ticket?.details?.error === 'DeviceNotRegistered') {
+          deadTokens.push(message.to);
+          console.error(`Push not sent (DeviceNotRegistered) for notification ${notificationId}, token ${message.to.slice(0, 24)}... removed.`);
+        } else {
+          console.error(`Push rejected for notification ${notificationId}, token ${message.to.slice(0, 24)}...: ${ticket?.details?.error || ticket?.message || 'no ticket returned'} (will retry)`);
+        }
       });
     } catch (error) {
-      // Expo couldn't be reached at all: put these notifications back so the next tick tries again
-      // (they stop being retried once they are older than MAX_AGE_MINUTES).
-      console.error('Push send failed:', error.response?.data?.errors?.[0]?.message || error.message);
-      for (const id of messageNotificationIds.slice(start, start + EXPO_CHUNK)) retryIds.add(id);
+      // Expo couldn't be reached at all: the notifications are released below so the next tick tries again.
+      console.error('Push send failed (will retry):', error.response?.data?.errors?.[0]?.message || error.message);
     }
   }
-  if (retryIds.size) await query('UPDATE notifications SET pushed_at = NULL WHERE id = ANY($1::uuid[])', [[...retryIds]]).catch(() => {});
+  // Release what was not delivered to any phone. A notification already accepted for another of the user's phones
+  // stays marked, so a retry never sends a duplicate to the phone that already got it.
+  const retryIds = [...attemptedIds].filter((id) => !deliveredIds.has(id)).concat([...noTokenIds]);
+  if (retryIds.length) await query('UPDATE notifications SET pushed_at = NULL WHERE id = ANY($1::uuid[])', [retryIds]).catch((error) => console.error('Could not release notifications for retry:', error.message));
 
   // The phone uninstalled the app or turned notifications off for good - stop sending to that token.
   if (deadTokens.length) await query('DELETE FROM push_tokens WHERE token = ANY($1::text[])', [deadTokens]).catch(() => {});
@@ -211,4 +222,146 @@ const runPushDispatcher = async () => {
   await checkPendingReceipts().catch((error) => console.error('Push receipt error:', error.message));
 };
 
-module.exports = { dispatchPendingPushes, runPushDispatcher, checkPendingReceipts, isExpoToken, _pendingReceipts: pendingReceipts };
+// ---------------------------------------------------------------------------------------------------------------
+// Push test: sends ONE real push (server -> Expo -> FCM/APNs -> phone) to the signed-in user's saved tokens, after a
+// short delay so the person can swipe the app away first. Each stage (token saved, Expo ticket, Google receipt) is
+// reported separately so a failure names the exact step. Kept in memory for an hour; the dispatcher is untouched.
+// ---------------------------------------------------------------------------------------------------------------
+const TEST_TTL_MS = 60 * 60 * 1000;
+const MAX_TEST_DELAY_SECONDS = 120;
+const MAX_TESTS_KEPT = 200;
+const pushTests = new Map(); // id -> { id, userId, devices, delaySeconds, startedAt, sentAt }
+
+const pruneTests = () => {
+  const now = Date.now();
+  for (const [id, test] of pushTests) if (now - test.startedAt > TEST_TTL_MS) pushTests.delete(id);
+  while (pushTests.size > MAX_TESTS_KEPT) pushTests.delete(pushTests.keys().next().value);
+};
+
+const tokenHint = (token) => `${token.slice(0, 18)}...${token.slice(-4)}`;
+
+const runPushTest = async (test) => {
+  const targets = test.devices.filter((device) => device.valid);
+  try {
+    if (targets.length) {
+      const tickets = await sendToExpo(targets.map((device) => ({
+        to: device.token,
+        title: 'CurveLead push test',
+        body: 'If you can read this with the app closed, push notifications work.',
+        data: { type: 'push_test', test_id: test.id },
+        sound: 'default',
+        priority: 'high',
+        channelId: 'lead-alerts',
+      })));
+      targets.forEach((device, index) => {
+        const ticket = tickets[index];
+        if (ticket?.status === 'ok') { device.ticket = 'ok'; device.ticketId = ticket.id || null; device.receipt = 'pending'; }
+        else { device.ticket = 'error'; device.ticketError = ticket?.details?.error || ticket?.message || 'unknown'; }
+      });
+    }
+  } catch (error) {
+    const reason = error.response?.data?.errors?.[0]?.message || error.message;
+    console.error('Push test send failed:', reason);
+    targets.forEach((device) => { device.ticket = 'error'; device.ticketError = `Could not reach Expo: ${reason}`; });
+  }
+  test.sentAt = Date.now();
+};
+
+/** Starts a test for this user and returns its public view (see describePushTest). */
+const startPushTest = async (userId, delaySeconds) => {
+  pruneTests();
+  const delay = Math.min(Math.max(Math.round(Number(delaySeconds) || 0), 0), MAX_TEST_DELAY_SECONDS);
+  const rows = (await query('SELECT token, platform, updated_at FROM push_tokens WHERE user_id = $1 ORDER BY updated_at DESC LIMIT 10', [userId])).rows;
+  const test = {
+    id: require('crypto').randomUUID(),
+    userId,
+    delaySeconds: delay,
+    startedAt: Date.now(),
+    sentAt: null,
+    devices: rows.map((row) => {
+      const valid = isExpoToken(row.token);
+      return {
+        token: row.token, platform: row.platform, registeredAt: row.updated_at, valid,
+        ticket: valid ? null : 'error', ticketError: valid ? null : 'Not a valid Expo push token', ticketId: null, receipt: null, receiptError: null,
+      };
+    }),
+  };
+  pushTests.set(test.id, test);
+  if (test.devices.length) {
+    const timer = setTimeout(() => {
+      runPushTest(test).catch((error) => console.error('Push test error:', error.message));
+    }, delay * 1000);
+    if (timer.unref) timer.unref();
+  }
+  return describePushTest(test);
+};
+
+/** Fetches any receipts that are ready for this test's accepted tickets (never throws). */
+const refreshTestReceipts = async (test) => {
+  const waiting = test.devices.filter((device) => device.ticket === 'ok' && device.ticketId && device.receipt === 'pending');
+  if (!waiting.length) return;
+  try {
+    const response = await axios.post(EXPO_RECEIPTS_URL, { ids: waiting.map((device) => device.ticketId) }, { timeout: 15000, headers: expoHeaders() });
+    const receipts = response.data?.data || {};
+    for (const device of waiting) {
+      const receipt = receipts[device.ticketId];
+      if (!receipt) continue;
+      if (receipt.status === 'ok') { device.receipt = 'ok'; continue; }
+      const code = receipt.details?.error || 'unknown';
+      device.receipt = 'error';
+      device.receiptError = code;
+      console.error(`Push test delivery failed (${code}) for token ${tokenHint(device.token)}: ${receipt.message || ''}`.trim());
+      if (code === 'DeviceNotRegistered') await query('DELETE FROM push_tokens WHERE token = $1', [device.token]).catch(() => {});
+    }
+  } catch (error) {
+    console.error('Push test receipt check failed:', error.response?.data?.errors?.[0]?.message || error.message);
+  }
+};
+
+const describePushTest = (test) => {
+  const devices = test.devices.map((device) => ({
+    token_hint: tokenHint(device.token),
+    platform: device.platform || null,
+    registered_at: device.registeredAt ? new Date(device.registeredAt).toISOString() : null,
+    valid_token: device.valid,
+    expo_project: null,
+    ticket: device.ticket,
+    ticket_error: device.ticketError,
+    receipt: device.receipt,
+    receipt_error: device.receiptError,
+  }));
+
+  if (!test.devices.length) {
+    return {
+      id: test.id, state: 'no_token', devices,
+      summary: 'The server has no push token saved for your account, so it has nothing to send to. Open the app, wait about 15 seconds on Notification Settings until it says "registered", then try again. If it says registered but this still appears, the app is probably talking to a different server than this one.',
+    };
+  }
+  if (!test.sentAt) {
+    const left = Math.max(0, Math.ceil((test.startedAt + test.delaySeconds * 1000 - Date.now()) / 1000));
+    return { id: test.id, state: 'waiting', devices, summary: left > 0 ? `The push will be sent in about ${left} seconds.` : 'Sending the push now.' };
+  }
+  const rejected = test.devices.find((device) => device.ticket === 'error' || device.receipt === 'error');
+  if (rejected) {
+    const code = rejected.receiptError || rejected.ticketError;
+    return { id: test.id, state: 'failed', devices, summary: `The push was not delivered (${code}). ${RECEIPT_ERROR_HINTS[code] || 'See the server log lines starting with "Push" for details.'}` };
+  }
+  if (test.devices.some((device) => device.receipt === 'pending')) {
+    return { id: test.id, state: 'sent', devices, summary: "Expo accepted the push. Google has not confirmed delivery yet - check again in a minute. If it never shows on the phone, check the phone's notification and battery settings." };
+  }
+  return {
+    id: test.id, state: 'sent', devices,
+    summary: 'Expo and Google both accepted the push, so the server side works. If the phone showed nothing, the phone is blocking it: Settings > Apps > CurveLead > Notifications (turn on "Lead alerts") and set Battery to Unrestricted.',
+  };
+};
+
+/** The stored test for this user (null if unknown, expired or not theirs), with fresh receipts. */
+const getPushTest = async (userId, id) => {
+  pruneTests();
+  const test = pushTests.get(id);
+  if (!test || test.userId !== userId) return null;
+  await refreshTestReceipts(test);
+  return describePushTest(test);
+};
+
+module.exports = { dispatchPendingPushes, runPushDispatcher, checkPendingReceipts, isExpoToken, startPushTest, getPushTest, _pendingReceipts: pendingReceipts };
