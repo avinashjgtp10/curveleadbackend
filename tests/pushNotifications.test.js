@@ -98,3 +98,23 @@ test('dispatchPendingPushes: delivers both projects, retries only undelivered no
   assert.equal(calls.some((c) => c.sql.includes('DELETE FROM push_tokens')), false);
   assert.ok(logs.some((l) => l.includes('HTTP 500') && l.includes('INTERNAL')));
 });
+
+test('dispatchPendingPushes: a user with no push token yet keeps the notification queued for retry', async () => {
+  installExpo(); push._projectByToken.clear(); calls.length = 0;
+  const warns = []; const origWarn = console.warn; console.warn = (...a) => warns.push(a.join(' '));
+  handler = (sql) => {
+    if (sql.startsWith('UPDATE notifications SET pushed_at = NOW()')) return { rows: [
+      { id: 'n1', user_id: 'u1', title: 'a', message: 'm', type: 'assignment', reference_type: null, reference_id: null },
+      { id: 'n2', user_id: 'u2', title: 'b', message: 'm', type: 'assignment', reference_type: null, reference_id: null }] };
+    if (sql.includes('FROM users')) return { rows: [{ id: 'u1', settings: {} }, { id: 'u2', settings: { notification_prefs: { assigned_to_me: false } } }] };
+    if (sql.includes('COUNT(*)')) return { rows: [] };
+    if (sql.includes('FROM push_tokens')) return { rows: [] };
+    return { rows: [] };
+  };
+  let sent;
+  try { sent = await push.dispatchPendingPushes(); } finally { console.warn = origWarn; }
+  assert.equal(sent, 0);
+  const retry = calls.find((c) => c.sql.includes('pushed_at = NULL'));
+  assert.deepEqual(retry.params, [['n1']]); // u1 is waiting for a token; u2 switched the group off, so it is not retried
+  assert.ok(warns.some((w) => w.includes('Push waiting')));
+});

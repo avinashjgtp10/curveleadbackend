@@ -101,6 +101,7 @@ const sendGrouped = async (messages, allowSplit = true) => {
 
 // Tickets Expo accepted, waiting for their receipt. Kept in memory: after a server restart the pending ones are
 // simply not checked (the push itself is unaffected).
+const warnedNoToken = new Set(); // notification ids already reported as waiting for a token (keeps the log to one line each)
 const pendingReceipts = []; // { id, token, notificationId, at }
 
 // What each receipt error means and what to do about it - logged so it is obvious why a phone got nothing.
@@ -192,11 +193,14 @@ const dispatchPendingPushes = async () => {
     if (!tokensByUser.has(row.user_id)) tokensByUser.set(row.user_id, []);
     tokensByUser.get(row.user_id).push(row.token);
   }
-  // The rows were already claimed above, so a user with no registered phone loses these pushes for good - say so, because
-  // otherwise "nothing arrives" leaves no trace in the logs at all.
+  // A user with no registered phone yet is not a permanent loss: the rows are put back below and retried every tick until
+  // they are MAX_AGE_MINUTES old, so a phone that registers shortly after (new login, token refresh) still gets them.
   const noPhone = claimed.rows.filter((row) => !(tokensByUser.get(row.user_id) || []).length);
-  if (noPhone.length) {
-    console.warn(`Push skipped: ${noPhone.length} notification(s) [${[...new Set(noPhone.map((r) => r.type))].join(', ')}] belong to user(s) with no push token registered (${[...new Set(noPhone.map((r) => r.user_id))].join(', ')}).`);
+  const newlyWaiting = noPhone.filter((row) => !warnedNoToken.has(row.id));
+  if (newlyWaiting.length) {
+    for (const row of newlyWaiting) warnedNoToken.add(row.id);
+    if (warnedNoToken.size > 5000) warnedNoToken.clear();
+    console.warn(`Push waiting: ${newlyWaiting.length} notification(s) [${[...new Set(newlyWaiting.map((r) => r.type))].join(', ')}] belong to user(s) with no push token registered (${[...new Set(newlyWaiting.map((r) => r.user_id))].join(', ')}); retrying for up to ${MAX_AGE_MINUTES} minutes.`);
   }
 
   const leadIds = [...new Set(claimed.rows.filter((row) => row.reference_type === 'lead' && row.reference_id).map((row) => row.reference_id))];
@@ -212,14 +216,15 @@ const dispatchPendingPushes = async () => {
   }
 
   const messages = [];
+  const waitingForToken = []; // wanted by the user's settings but no phone registered yet
   const skipped = []; // notifications deliberately not pushed (type:reason), logged below
   const messageNotificationIds = []; // same order as `messages`, so a failed batch can be put back in the queue
   for (const row of claimed.rows) {
     const lead = row.reference_type === 'lead' ? leads.get(row.reference_id) : null;
     const userSettings = settingsByUser.get(row.user_id);
-    if (!(tokensByUser.get(row.user_id) || []).length) continue; // already reported above
-    if (!isNotificationEnabled(userSettings, row.type)) { skipped.push(`${row.type}:switched-off`); continue; }
-    if (lead && lead.is_lost && shouldSkipForLostLead(userSettings, row.type)) { skipped.push(`${row.type}:lost-lead`); continue; }
+    if (!isNotificationEnabled(userSettings, row.type)) { if ((tokensByUser.get(row.user_id) || []).length) skipped.push(`${row.type}:switched-off`); continue; }
+    if (lead && lead.is_lost && shouldSkipForLostLead(userSettings, row.type)) { if ((tokensByUser.get(row.user_id) || []).length) skipped.push(`${row.type}:lost-lead`); continue; }
+    if (!(tokensByUser.get(row.user_id) || []).length) { waitingForToken.push(row.id); continue; } // reported above, retried below
     const data = {
       notification_id: row.id,
       type: row.type,
@@ -240,6 +245,7 @@ const dispatchPendingPushes = async () => {
     }
   }
   if (skipped.length) console.log(`Push not sent for ${skipped.length} notification(s) because of the user's settings: ${skipped.join(', ')}`);
+  if (waitingForToken.length) await query('UPDATE notifications SET pushed_at = NULL WHERE id = ANY($1::uuid[])', [waitingForToken]).catch((error) => console.error('Could not release notifications for retry:', error.message));
   if (!messages.length) return 0;
 
   let sent = 0;
