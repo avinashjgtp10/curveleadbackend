@@ -9,8 +9,9 @@ const { cleanLeadInput } = require('../utils/leadFieldInput');
 
 // A lead with recorded payments is never hard-deleted (the ledger keeps its rows forever): the database refuses it,
 // and we turn that refusal into a message that says what to do instead.
-const HAS_PAYMENTS_MESSAGE = 'This lead has recorded payments and cannot be deleted. Mark it as Lost to archive it instead.';
-const hasPaymentsError = (e) => !!e && (e.code === '23001' || e.code === '23503') && /lead_payments/.test(`${e.constraint || ''} ${e.table || ''} ${e.message || ''}`);
+const HAS_PAYMENTS_MESSAGE = 'This lead has recorded payments or booking history and cannot be deleted. Mark it as Lost to archive it instead.';
+// booking_adjustments is also ON DELETE RESTRICT (audit trail of booked-value changes), so it blocks delete the same way.
+const hasPaymentsError = (e) => !!e && (e.code === '23001' || e.code === '23503') && /lead_payments|booking_adjustments/.test(`${e.constraint || ''} ${e.table || ''} ${e.message || ''}`);
 const { computeFollowupHealth, MISSED_AFTER_HOURS, CRITICAL_AFTER_HOURS } = require('../utils/followupHealth');
 const { computeLeadSla, TARGET_RESPONSE_MINUTES, ESCALATION_AFTER_MINUTES, MISSED_AFTER_MINUTES } = require('../utils/leadSla');
 const { recordFirstResponse } = require('../utils/leadResponse');
