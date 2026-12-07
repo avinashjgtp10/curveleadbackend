@@ -297,4 +297,116 @@ const runPushDispatcher = async () => {
   await checkPendingReceipts().catch((error) => console.error('Push receipt error:', error.message));
 };
 
-module.exports = { sendGrouped, _projectByToken: projectByToken, dispatchPendingPushes, runPushDispatcher, checkPendingReceipts, isExpoToken, _pendingReceipts: pendingReceipts };
+// ---------------------------------------------------------------------------------------------------------------------
+// Self-test: lets a signed-in person send ONE real push to their own phone(s) and see, stage by stage, what happened
+// (token saved? Expo ticket? Google/Apple receipt?). It never touches the notifications table and never deletes a token.
+// Results live in memory for an hour.
+// ---------------------------------------------------------------------------------------------------------------------
+const TEST_TTL_MS = 60 * 60 * 1000;
+const TEST_MIN_GAP_MS = 20 * 1000; // one test per person every 20 s
+const MAX_TESTS = 200;
+const pushTests = new Map(); // id -> test
+const lastTestAt = new Map(); // userId -> ms
+
+const tokenHint = (token) => `...${String(token).slice(-6)}`; // never the whole token
+
+const pruneTests = () => {
+  const now = Date.now();
+  for (const [id, t] of pushTests) if (now - t.createdAt > TEST_TTL_MS) pushTests.delete(id);
+  while (pushTests.size > MAX_TESTS) pushTests.delete(pushTests.keys().next().value);
+};
+
+const runTestSend = async (test) => {
+  const messages = test.devices.filter((d) => d.valid).map((d) => ({
+    to: d.token, title: 'CurveLead server test', body: 'If you can see this with the app closed, push notifications work.',
+    data: { type: 'test' }, sound: 'default', priority: 'high', channelId: 'lead-alerts',
+  }));
+  const tickets = messages.length ? await sendGrouped(messages) : [];
+  const valid = test.devices.filter((d) => d.valid);
+  valid.forEach((device, i) => {
+    const ticket = tickets[i];
+    device.project = projectByToken.get(device.token) || null;
+    if (ticket?.status === 'ok') { device.ticket = 'ok'; device.ticketId = ticket.id || null; device.receipt = 'pending'; }
+    else {
+      device.ticket = 'error';
+      device.ticketError = ticket?.details?.error || (ticket?.requestFailed ? 'RequestFailed' : 'unknown');
+      device.ticketMessage = redact(ticket?.message) || null;
+    }
+  });
+  test.state = 'sent';
+  test.sentAt = Date.now();
+};
+
+/** Starts a test for one user. Returns the test id; the push goes out after `delaySeconds` so the app can be closed first. */
+const startPushTest = async (userId, { delaySeconds = 20 } = {}) => {
+  const last = lastTestAt.get(userId) || 0;
+  if (Date.now() - last < TEST_MIN_GAP_MS) return { error: 'TOO_SOON' };
+  lastTestAt.set(userId, Date.now());
+  pruneTests();
+  const rows = (await query('SELECT token, platform, updated_at FROM push_tokens WHERE user_id = $1 ORDER BY updated_at DESC', [userId])).rows;
+  const delay = Math.min(60, Math.max(0, Math.round(Number(delaySeconds) || 0)));
+  const test = {
+    id: require('crypto').randomUUID(), userId, createdAt: Date.now(), sendAt: Date.now() + delay * 1000,
+    state: rows.length ? 'waiting' : 'no_token',
+    devices: rows.map((r) => ({ token: r.token, valid: isExpoToken(r.token), platform: r.platform || null, registeredAt: r.updated_at, hint: tokenHint(r.token) })),
+  };
+  pushTests.set(test.id, test);
+  if (rows.length) {
+    const timer = setTimeout(() => { runTestSend(test).catch((error) => { test.state = 'failed'; test.failure = redact(error.message); }); }, delay * 1000);
+    if (timer.unref) timer.unref();
+  }
+  return { test };
+};
+
+const refreshTestReceipts = async (test) => {
+  const pending = test.devices.filter((d) => d.receipt === 'pending' && d.ticketId);
+  if (!pending.length) return;
+  try {
+    const response = await axios.post(EXPO_RECEIPTS_URL, { ids: pending.map((d) => d.ticketId) }, { timeout: 15000, headers: expoHeaders() });
+    const receipts = response.data?.data || {};
+    for (const device of pending) {
+      const receipt = receipts[device.ticketId];
+      if (!receipt) continue;
+      if (receipt.status === 'ok') device.receipt = 'ok';
+      else { device.receipt = 'error'; device.receiptError = receipt.details?.error || 'unknown'; device.receiptMessage = redact(receipt.message) || null; }
+    }
+  } catch (error) { test.receiptCheckError = redact(expoErrorOf(error).message); }
+};
+
+const plainSummary = (test) => {
+  if (test.state === 'no_token') return 'The server has NO push token saved for your user. The phone must register: open Notification Settings and tap "Re-register this phone", then test again.';
+  if (test.state === 'failed') return `The test could not be sent: ${test.failure || 'unknown error'}.`;
+  if (test.state === 'waiting') return `Sending in ${Math.max(0, Math.ceil((test.sendAt - Date.now()) / 1000))} seconds. Close the app completely now (swipe it away).`;
+  const bad = test.devices.filter((d) => !d.valid);
+  if (bad.length === test.devices.length) return 'The saved token is not a valid Expo push token. Tap "Re-register this phone".';
+  const rejected = test.devices.find((d) => d.ticket === 'error');
+  if (rejected) {
+    const code = rejected.ticketError;
+    if (code === 'DeviceNotRegistered') return 'Expo says this token is not registered. Tap "Re-register this phone" (the app may have been reinstalled or built under another Expo project).';
+    if (code === 'PUSH_TOO_MANY_EXPERIENCE_IDS') return 'Your tokens belong to different Expo projects. Log out and in again on the newest build.';
+    return `Expo rejected the push (${code}): ${rejected.ticketMessage || ''}`.trim();
+  }
+  const failed = test.devices.find((d) => d.receipt === 'error');
+  if (failed) return `Expo accepted the push but Google/Apple refused it (${failed.receiptError}). ${RECEIPT_ERROR_HINTS[failed.receiptError] || failed.receiptMessage || ''}`.trim();
+  if (test.devices.some((d) => d.receipt === 'ok')) return 'DELIVERED to Google/Apple. If nothing appeared on the phone, the cause is on the phone itself: notification permission, the "Lead alerts" channel, battery restrictions, or a manufacturer auto-start setting.';
+  return 'Expo accepted the push. Waiting for Google\'s answer (can take a few minutes). Check again shortly.';
+};
+
+/** Current state of a test, for its owner only. Asks Expo for receipts that are still pending. */
+const getPushTest = async (id, userId) => {
+  const test = pushTests.get(id);
+  if (!test || test.userId !== userId) return null;
+  if (test.state === 'sent') await refreshTestReceipts(test);
+  return {
+    id: test.id, state: test.state, summary: plainSummary(test), receipt_check_error: test.receiptCheckError || null,
+    devices: test.devices.map((d) => ({
+      token_hint: d.hint, platform: d.platform, registered_at: d.registeredAt, valid_token: d.valid, expo_project: d.project || null,
+      ticket: d.ticket || null, ticket_error: d.ticketError || null, receipt: d.receipt || null, receipt_error: d.receiptError || null,
+    })),
+  };
+};
+
+module.exports = {
+  sendGrouped, _projectByToken: projectByToken, dispatchPendingPushes, runPushDispatcher, checkPendingReceipts, isExpoToken, _pendingReceipts: pendingReceipts,
+  startPushTest, getPushTest, _pushTests: pushTests, _lastTestAt: lastTestAt,
+};
