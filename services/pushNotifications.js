@@ -163,6 +163,9 @@ const dispatchPendingPushes = async () => {
      WHERE id IN (
        SELECT id FROM notifications
        WHERE pushed_at IS NULL AND created_at > NOW() - ($1 || ' minutes')::interval
+         -- A user with no registered phone is left unclaimed (not marked as pushed), so the push still goes out if the
+         -- phone registers within MAX_AGE_MINUTES instead of being lost for good.
+         AND EXISTS (SELECT 1 FROM push_tokens pt WHERE pt.user_id = notifications.user_id)
        ORDER BY created_at ASC LIMIT $2
        FOR UPDATE SKIP LOCKED
      )
