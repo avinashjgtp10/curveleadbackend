@@ -1,5 +1,5 @@
 const { query } = require('../config/db');
-const { isExpoToken } = require('../services/pushNotifications');
+const { isExpoToken, startPushTest, getPushTest } = require('../services/pushNotifications');
 const { isSchemaError, migrationFor } = require('../utils/schemaErrors');
 const { NOTIFICATION_GROUPS, isNotificationEnabled, shouldSkipForLostLead } = require('../utils/notificationTypes');
 
@@ -149,7 +149,31 @@ const unregisterPushToken = async (req, res) => {
   } catch (error) { console.error('Unregister push token error:', error); res.status(500).json({ error: 'Could not remove the push token.' }); }
 };
 
+// POST /api/notifications/push-test - send one real push to the signed-in user's own phone(s) after a short delay (so the app
+// can be closed first). Creates no notification row and deletes no token. Poll GET /push-test/:id for the stage-by-stage result.
+const sendTestPush = async (req, res) => {
+  try {
+    const started = await startPushTest(req.user.id, { delaySeconds: req.body && req.body.delay_seconds });
+    if (started.error === 'TOO_SOON') return res.status(429).json({ error: 'Please wait a few seconds before sending another test.' });
+    res.status(202).json(await getPushTest(started.test.id, req.user.id));
+  } catch (error) {
+    console.error('Push test error:', error.code, error.message);
+    if (isSchemaError(error)) return res.status(503).json({ error: 'Push notifications are not set up on the server yet (database migration pending).' });
+    res.status(500).json({ error: 'Could not start the push test.' });
+  }
+};
+
+// GET /api/notifications/push-test/:id - progress of a test started by the same user.
+const getTestPush = async (req, res) => {
+  try {
+    const result = await getPushTest(req.params.id, req.user.id);
+    if (!result) return res.status(404).json({ error: 'Test not found (it expires after an hour or if the server restarted).' });
+    res.json(result);
+  } catch (error) { console.error('Push test status error:', error.message); res.status(500).json({ error: 'Could not read the push test.' }); }
+};
+
 module.exports = {
+  sendTestPush, getTestPush,
   registerPushToken, unregisterPushToken,
   getNotifications, markAsRead, markAllAsRead, markVisibleAsRead, getUnreadCount, getNotificationGroups,
   createNotification, notifyNewLeadToAdmins,
