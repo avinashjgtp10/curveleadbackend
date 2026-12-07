@@ -36,7 +36,7 @@ function loadController(db) {
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'controllers/leadController.js'), 'utf8'), {
     module, exports: module.exports, console, Date, JSON, Set, Map, Promise, Intl, Math, Number, String, Array, Object, process: { env: {} }, setTimeout, Buffer,
     require: (k) => ({
-      '../config/db': db, '../utils/leadFieldInput': require('../utils/leadFieldInput'), '../utils/dataQuality': require('../utils/dataQuality'),
+      '../config/db': db, '../utils/leadFieldInput': require('../utils/leadFieldInput'), '../utils/leadTimezone': require('../utils/leadTimezone'), '../utils/workspaceLocale': { getWorkspaceLocale: async () => ({ country: 'IN', timezone: 'Asia/Kolkata' }) },  '../utils/dataQuality': require('../utils/dataQuality'),
       '../utils/automationTriggers': { checkStageChangeTriggers: quiet, checkLeadStatusTriggers: quiet, checkNewLeadTriggers: quiet },
       '../utils/leadResponse': { recordFirstResponse: quiet },
     }[k] || {}),

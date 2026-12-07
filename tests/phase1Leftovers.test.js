@@ -30,7 +30,7 @@ test('Meta test leads are recognised by the testing tool placeholder and by noth
 
 test('the flag is written to the lead, is optional-column safe, and the CTWA endpoint ignores test leads and lifetime spend', () => {
   assert.match(read('services/metaLeads.js'), /\.\.\.\(isMetaTestLead\(lead\) \? \{ is_test_lead: true \} : \{\}\)/);
-  assert.match(read('services/leadIngestion.js'), /OPTIONAL_COLUMNS = \['meta_form_id', 'is_test_lead'\]/);
+  assert.match(read('services/leadIngestion.js'), /OPTIONAL_COLUMNS = \['meta_form_id', 'is_test_lead'/);
   const hub = read('controllers/whatsappHubController.js');
   assert.equal((hub.match(/to_jsonb\(l\)->>'is_test_lead'/g) || []).length, 3, 'summary, campaigns and recent all skip test leads');
   assert.doesNotMatch(hub, /c\.actual_spend|parseFloat\(r\.actual_spend\)/, 'no lifetime spend in the cost per lead');

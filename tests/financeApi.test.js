@@ -145,7 +145,7 @@ function loadLeads(db, financeFlags) {
   const quiet = async () => {};
   vm.runInNewContext(read('controllers/leadController.js'), {
     module, exports: module.exports, console, Date, JSON, Set, Map, Promise, Intl, Math, Number, String, Array, Object, process: { env: {} }, setTimeout, Buffer,
-    require: (k) => ({ '../config/db': db, '../utils/leadFieldInput': require('../utils/leadFieldInput'), '../utils/dataQuality': require('../utils/dataQuality'), '../utils/financeFlags': financeFlags,
+    require: (k) => ({ '../config/db': db, '../utils/leadFieldInput': require('../utils/leadFieldInput'), '../utils/leadTimezone': require('../utils/leadTimezone'), '../utils/workspaceLocale': { getWorkspaceLocale: async () => ({ country: 'IN', timezone: 'Asia/Kolkata' }) },  '../utils/dataQuality': require('../utils/dataQuality'), '../utils/financeFlags': financeFlags,
       '../utils/automationTriggers': { checkStageChangeTriggers: quiet, checkLeadStatusTriggers: quiet, checkNewLeadTriggers: quiet }, '../utils/leadResponse': { recordFirstResponse: quiet },
       '../utils/deletedLeads': { tombstoneMetaLead: quiet } }[k] || {}),
   });
