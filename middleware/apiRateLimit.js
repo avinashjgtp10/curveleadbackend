@@ -20,6 +20,12 @@ const BACKGROUND_GET = [
 ];
 const isBackgroundPoll = (req) => req.method === 'GET' && BACKGROUND_GET.some((re) => re.test((req.originalUrl || req.url).split('?')[0]));
 
+// Sign-in endpoints have their own limiter (middleware/authRateLimit.js, keyed by IP + email). They are left out of the
+// shared per-IP bucket: behind a mobile network or a proxy many people share one IP, and one busy IP used to lock
+// everybody out of logging in.
+const AUTH_CREDENTIAL_POST = /^\/api(\/v1)?\/auth\/(login|request-otp|verify-otp|forgot-password)$/;
+const isAuthCredentialPost = (req) => req.method === 'POST' && AUTH_CREDENTIAL_POST.test((req.originalUrl || req.url).split('?')[0]);
+
 const userIdFrom = (req) => {
   const auth = req.headers.authorization || '';
   if (!auth.startsWith('Bearer ')) return null;
@@ -54,7 +60,7 @@ function createApiLimiter({ env = process.env, log = console.warn, now = Date.no
       keyGenerator: (req) => { const id = userIdFrom(req); return id ? `user:${id}` : `ip:${req.ip}`; },
       standardHeaders: true,   // RateLimit-* and Retry-After
       legacyHeaders: false,
-      skip: (req) => skip(req) || (usersUnlimited && !!userIdFrom(req)),
+      skip: (req) => skip(req) || isAuthCredentialPost(req) || (usersUnlimited && !!userIdFrom(req)),
       handler: (req, res) => {
         const resetAt = req.rateLimit?.resetTime ? new Date(req.rateLimit.resetTime).getTime() : now() + WINDOW_MS;
         const retryAfterSeconds = Math.max(1, Math.ceil((resetAt - now()) / 1000));
