@@ -133,7 +133,7 @@ const checkPendingReceipts = async () => {
         const receipt = receipts[entry.id];
         if (!receipt) continue; // not ready yet - asked again next time, until RECEIPT_MAX_AGE_MS
         finished.add(entry.id);
-        if (receipt.status === 'ok') continue;
+        if (receipt.status === 'ok') { console.log(`Push receipt ok (delivered to Google/Apple) for notification ${entry.notificationId}, token ${entry.token.slice(0, 24)}...`); continue; }
         failed += 1;
         const code = receipt.details?.error || 'unknown';
         console.error(`Push delivery failed (${code}) for notification ${entry.notificationId}, token ${entry.token.slice(0, 24)}...${entry.project ? ` [project ${entry.project}]` : ''}: ${redact(receipt.message)} ${RECEIPT_ERROR_HINTS[code] ? `-> ${RECEIPT_ERROR_HINTS[code]}` : ''}`.trim());
@@ -227,6 +227,7 @@ const dispatchPendingPushes = async () => {
     };
     for (const token of tokensByUser.get(row.user_id) || []) {
       messageNotificationIds.push(row.id);
+      console.log(`Push queued: notification ${row.id} (${row.type}) -> user ${row.user_id}, token ${token.slice(0, 24)}...`);
       messages.push({
         to: token,
         title: row.title,
