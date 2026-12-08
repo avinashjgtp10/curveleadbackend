@@ -39,7 +39,7 @@ const SORT_COLUMNS = {
 
 const getLeads = async (req, res) => {
   try {
-    const { stage, lead_status, source, score, followup_health, sla_status, assigned_to, search, date_field, date_from, date_to, sort, dir, hide_stages, has_attachment, stalled } = req.query;
+    const { stage, lead_status, source, score, followup_health, sla_status, assigned_to, country, search, date_field, date_from, date_to, sort, dir, hide_stages, has_attachment, stalled } = req.query;
     const page = Math.max(1, parseInt(req.query.page) || 1);
     const limit = Math.min(1000, Math.max(1, parseInt(req.query.limit) || 20));
     const offset = (page - 1) * limit;
@@ -103,6 +103,15 @@ const getLeads = async (req, res) => {
     if (req.user.role !== 'staff') {
       if (assigned_to === 'unassigned') { whereClause += ` AND l.assigned_to IS NULL`; }
       else if (assigned_to) { whereClause += ` AND l.assigned_to = $${i++}`; params.push(assigned_to); }
+    }
+    if (country && /^[A-Za-z]{2}$/.test(country)) {
+      // Leads without a saved country fall back to the calling code of their phone number (+971 = UAE).
+      let callingCode = '';
+      try { callingCode = require('libphonenumber-js').getCountryCallingCode(country.toUpperCase()); } catch { /* unknown country */ }
+      whereClause += ` AND (UPPER(l.country) = $${i++}`;
+      params.push(country.toUpperCase());
+      if (callingCode) { whereClause += ` OR (COALESCE(l.country, '') = '' AND l.phone LIKE $${i++})`; params.push(`+${callingCode}%`); }
+      whereClause += ')';
     }
     const dateColumn = date_field === 'created_at' ? 'l.created_at' : 'COALESCE(l.lead_date, l.created_at)';
     if (date_from) { whereClause += ` AND ${dateColumn} >= $${i++}`; params.push(date_from); }
