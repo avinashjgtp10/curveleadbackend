@@ -23,8 +23,14 @@ const isBackgroundPoll = (req) => req.method === 'GET' && BACKGROUND_GET.some((r
 // Sign-in endpoints have their own limiter (middleware/authRateLimit.js, keyed by IP + email). They are left out of the
 // shared per-IP bucket: behind a mobile network or a proxy many people share one IP, and one busy IP used to lock
 // everybody out of logging in.
-const AUTH_CREDENTIAL_POST = /^\/api(\/v1)?\/auth\/(login|request-otp|verify-otp|forgot-password)$/;
-const isAuthCredentialPost = (req) => req.method === 'POST' && AUTH_CREDENTIAL_POST.test((req.originalUrl || req.url).split('?')[0]);
+// Google sign-in is verified by Google, and reset / invite tokens are 64-hex secrets that cannot be guessed, so those need
+// no per-IP limit either. Signup stays in the shared per-IP budget (it is the one open to spam).
+const AUTH_CREDENTIAL_POST = /^\/api(\/v1)?\/auth\/(login|request-otp|verify-otp|forgot-password|google|reset-password|accept-invite)$/;
+const AUTH_INVITE_GET = /^\/api(\/v1)?\/auth\/invite\/[^/]+$/;
+const isAuthCredentialPost = (req) => {
+  const url = (req.originalUrl || req.url).split('?')[0];
+  return (req.method === 'POST' && AUTH_CREDENTIAL_POST.test(url)) || (req.method === 'GET' && AUTH_INVITE_GET.test(url));
+};
 
 const userIdFrom = (req) => {
   const auth = req.headers.authorization || '';
