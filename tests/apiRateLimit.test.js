@@ -60,9 +60,9 @@ test('users have separate buckets even from one IP; anonymous traffic is keyed b
     for (let i = 0; i < 2; i++) await s.call('/api/leads', { user: 'a', ip: '1.1.1.1' });
     assert.equal((await s.call('/api/leads', { user: 'a', ip: '1.1.1.1' })).status, 429);
     assert.equal((await s.call('/api/leads', { user: 'b', ip: '1.1.1.1' })).status, 200); // colleague on the same IP is fine
-    for (let i = 0; i < 2; i++) await s.call('/api/auth/login', { method: 'POST', ip: '2.2.2.2' });
-    assert.equal((await s.call('/api/auth/login', { method: 'POST', ip: '2.2.2.2' })).status, 429);
-    assert.equal((await s.call('/api/auth/login', { method: 'POST', ip: '3.3.3.3' })).status, 200);
+    for (let i = 0; i < 2; i++) await s.call('/api/auth/signup', { method: 'POST', ip: '2.2.2.2' });
+    assert.equal((await s.call('/api/auth/signup', { method: 'POST', ip: '2.2.2.2' })).status, 429);
+    assert.equal((await s.call('/api/auth/signup', { method: 'POST', ip: '3.3.3.3' })).status, 200);
   } finally { await s.close(); }
 });
 
@@ -101,7 +101,7 @@ test('RATE_LIMIT_USER_DISABLED removes the limit for signed-in users only', asyn
   try {
     for (let i = 0; i < 20; i++) assert.equal((await s.call('/api/leads', { user: 'u1' })).status, 200);
     for (let i = 0; i < 20; i++) assert.equal((await s.call('/api/notifications', { user: 'u1' })).status, 200);
-    for (let i = 0; i < 3; i++) assert.equal((await s.call('/api/auth/login', { method: 'POST', ip: '9.9.9.9' })).status, 200);
-    assert.equal((await s.call('/api/auth/login', { method: 'POST', ip: '9.9.9.9' })).status, 429); // anonymous still limited
+    for (let i = 0; i < 3; i++) assert.equal((await s.call('/api/auth/signup', { method: 'POST', ip: '9.9.9.9' })).status, 200);
+    assert.equal((await s.call('/api/auth/signup', { method: 'POST', ip: '9.9.9.9' })).status, 429); // anonymous still limited
   } finally { await s.close(); }
 });

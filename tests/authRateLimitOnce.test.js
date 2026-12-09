@@ -28,10 +28,7 @@ const boot = async (env = { RATE_LIMIT_IP_MAX: '500', RATE_LIMIT_USER_MAX: '2000
 // Requests that never reach the database: missing input, unauthenticated, redirects.
 const ROUTES = [
   ['GET', '/api/auth/me'],
-  ['POST', '/api/auth/login', {}],
-  ['POST', '/api/auth/google', {}],
-  ['POST', '/api/auth/request-otp', {}],
-  ['POST', '/api/auth/verify-otp', {}],
+  ['POST', '/api/auth/signup', {}],
   ['GET', '/api/auth/google/start'],
   ['GET', '/api/auth/google/callback?error=access_denied'],
   ['GET', '/api/v1/auth/google/start'],
@@ -84,4 +81,18 @@ test('server.js never mounts the limiter twice on the same path, and auth goes t
   assert.deepEqual(dupes, [], `apiLimiter mounted more than once on: ${dupes.join(', ')}`);
   assert.ok(!mounts.some((p) => p.startsWith('/api/auth') || p.startsWith('/api/v1/auth')), 'auth must be mounted via routes/authMounts.js');
   assert.match(src, /require\('\.\/routes\/authMounts'\)\(app, apiLimiter\)/);
+});
+
+// login / otp / forgot-password have their own limiter (middleware/authRateLimit.js) and must NOT spend the shared per-IP budget,
+// otherwise one busy IP (mobile network, proxy) locks everybody out of signing in.
+test('sign-in routes do not consume the shared per-IP budget', async () => {
+  const s = await boot({ RATE_LIMIT_IP_MAX: '3', RATE_LIMIT_USER_MAX: '3', RATE_LIMIT_BACKGROUND_USER_MAX: '3' });
+  try {
+    for (const url of ['/api/auth/login', '/api/auth/request-otp', '/api/auth/verify-otp', '/api/auth/google', '/api/auth/reset-password', '/api/auth/login', '/api/v1/auth/login']) {
+      const res = await fetch(s.base + url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      assert.notEqual(res.status, 429, url);
+    }
+    // the shared budget is still intact for everything else
+    for (let i = 0; i < 3; i++) assert.notEqual((await fetch(`${s.base}/api/auth/me`)).status, 429);
+  } finally { await s.close(); }
 });
