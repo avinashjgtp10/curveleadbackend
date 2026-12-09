@@ -284,11 +284,26 @@ let running = false;
 // is enough - no server restart needed.
 const RETRY_AFTER_MIGRATION_MS = 5 * 60 * 1000;
 let pausedUntil = 0;
+// A tick that never finishes (a hung database call) would keep `running` true and silently stop every push until a
+// restart. After STUCK_AFTER_MS the guard is released. The heartbeat line proves in the log that the dispatcher is alive.
+const STUCK_AFTER_MS = 90 * 1000;
+const HEARTBEAT_MS = 5 * 60 * 1000;
+let runStartedAt = 0;
+let lastHeartbeatAt = 0;
+let ticksSinceHeartbeat = 0;
+let sentSinceHeartbeat = 0;
 /** Safe to call on a timer: skips a tick if the previous one is still running and never throws. */
 const runPushDispatcher = async () => {
+  if (running && Date.now() - runStartedAt > STUCK_AFTER_MS) {
+    console.error(`Push dispatcher was stuck for ${Math.round((Date.now() - runStartedAt) / 1000)}s; releasing it so pushes continue.`);
+    running = false;
+  }
   if (running || Date.now() < pausedUntil) return;
   running = true;
-  try { await dispatchPendingPushes(); }
+  runStartedAt = Date.now();
+  ticksSinceHeartbeat += 1;
+  if (!lastHeartbeatAt) lastHeartbeatAt = Date.now();
+  try { sentSinceHeartbeat += await dispatchPendingPushes(); }
   catch (error) {
     // 42703 / 42P01 = the migration hasn't been run yet. Say so once per pause instead of failing every few seconds.
     if (error.code === '42703' || error.code === '42P01') {
@@ -297,6 +312,10 @@ const runPushDispatcher = async () => {
     } else console.error('Push dispatcher error:', error.message);
   }
   finally { running = false; }
+  if (Date.now() - lastHeartbeatAt >= HEARTBEAT_MS) {
+    console.log(`Push dispatcher alive: ${ticksSinceHeartbeat} run(s) and ${sentSinceHeartbeat} push(es) accepted by Expo in the last ${Math.round((Date.now() - lastHeartbeatAt) / 60000)} min.`);
+    lastHeartbeatAt = Date.now(); ticksSinceHeartbeat = 0; sentSinceHeartbeat = 0;
+  }
   // After sending, so a slow or failing receipt check can never hold up or break the dispatcher.
   await checkPendingReceipts().catch((error) => console.error('Push receipt error:', error.message));
 };
