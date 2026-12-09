@@ -1009,7 +1009,7 @@ const bulkUpdate = async (req, res) => {
     sets.push('updated_at = NOW()');
     params.push(ids);
 
-    const previous = stage !== undefined ? await query('SELECT id,stage FROM leads WHERE tenant_id = $1 AND merged_into_id IS NULL AND id=ANY($2::uuid[])', [req.tenantId,ids]) : { rows: [] };
+    const previous = stage !== undefined || assigned_to ? await query('SELECT id,stage,name,assigned_to FROM leads WHERE tenant_id = $1 AND merged_into_id IS NULL AND id=ANY($2::uuid[])', [req.tenantId,ids]) : { rows: [] };
     const result = await query(
       `UPDATE leads SET ${sets.join(', ')} WHERE tenant_id = $1 AND id = ANY($${i}::uuid[]) RETURNING id`,
       params
@@ -1023,6 +1023,20 @@ const bulkUpdate = async (req, res) => {
           [req.tenantId, row.id, statusChangeTitle(row.stage, stageName, 'Stage'), req.user.id]
         ).catch(() => {})
       ));
+    }
+
+    // Leads that just moved to someone else: tell the new owner (once, however many leads), unless they did it themselves.
+    // Created through createNotification so their Notification Settings apply and the push dispatcher sends it.
+    if (assigned_to && assigned_to !== req.user.id) {
+      const moved = previous.rows.filter(row => row.assigned_to !== assigned_to);
+      if (moved.length) {
+        createNotification(
+          req.tenantId, assigned_to,
+          moved.length === 1 ? 'Lead assigned to you' : `${moved.length} leads assigned to you`,
+          moved.length === 1 ? `${moved[0].name} has been assigned to you` : `${moved.slice(0, 3).map(row => row.name).join(', ')}${moved.length > 3 ? ` and ${moved.length - 3} more` : ''}`,
+          'assignment', moved.length === 1 ? 'lead' : null, moved.length === 1 ? moved[0].id : null
+        ).catch(() => {});
+      }
     }
 
     res.json({ updated: result.rowCount });
