@@ -288,6 +288,7 @@ let pausedUntil = 0;
 // restart. After STUCK_AFTER_MS the guard is released. The heartbeat line proves in the log that the dispatcher is alive.
 const STUCK_AFTER_MS = 90 * 1000;
 const HEARTBEAT_MS = 5 * 60 * 1000;
+let triedAddingPushedAt = false;
 let runStartedAt = 0;
 let lastHeartbeatAt = 0;
 let ticksSinceHeartbeat = 0;
@@ -306,7 +307,15 @@ const runPushDispatcher = async () => {
   try { sentSinceHeartbeat += await dispatchPendingPushes(); }
   catch (error) {
     // 42703 / 42P01 = the migration hasn't been run yet. Say so once per pause instead of failing every few seconds.
-    if (error.code === '42703' || error.code === '42P01') {
+    if (error.code === '42703' && /pushed_at/.test(error.message || '') && !triedAddingPushedAt) {
+      // The one column the dispatcher needs on notifications is missing (the migration never ran). Adding it is idempotent
+      // and safe, and without it every real push fails while the push test (which does not use it) still works.
+      triedAddingPushedAt = true;
+      try {
+        await query('ALTER TABLE notifications ADD COLUMN IF NOT EXISTS pushed_at TIMESTAMP');
+        console.error('Push dispatcher: notifications.pushed_at was missing; added it. Pushes resume on the next run.');
+      } catch (alterError) { console.error('Push dispatcher: could not add notifications.pushed_at:', alterError.message); }
+    } else if (error.code === '42703' || error.code === '42P01') {
       pausedUntil = Date.now() + RETRY_AFTER_MIGRATION_MS;
       console.error('Push notifications are off: run models/migration_push_notifications.sql (checking again in 5 minutes).');
     } else console.error('Push dispatcher error:', error.message);
