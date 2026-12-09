@@ -22,6 +22,7 @@ function controllerWith(ingest, found = undefined) {
   const calls = [];
   const controller = load('controllers/leadController.js', {
     '../utils/dataQuality': quality,
+    '../utils/leadTimezone': require('../utils/leadTimezone'),
     '../utils/workspaceLocale': { getWorkspaceLocale: async () => ({ country: 'IN' }), localeFromSettings: () => ({ country: 'IN' }) },
     '../services/leadIngestion': {
       ingestLead: async (tenantId, data, options) => { calls.push({ tenantId, data, options }); return ingest(data); },

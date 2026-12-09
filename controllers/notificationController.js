@@ -76,7 +76,7 @@ const createNotification = async (tenantId, userId, title, message, type = 'info
   try {
     const userResult = await query('SELECT settings FROM users WHERE id = $1', [userId]);
     const userSettings = userResult.rows[0]?.settings;
-    if (!isNotificationEnabled(userSettings, type)) return;
+    if (!isNotificationEnabled(userSettings, type)) { console.log(`Notification skipped (switched off in the user's settings): type ${type}, user ${userId}`); return; }
 
     if (referenceType === 'lead' && referenceId && shouldSkipForLostLead(userSettings, type)) {
       const leadIsLost = await query(
@@ -92,6 +92,7 @@ const createNotification = async (tenantId, userId, title, message, type = 'info
        VALUES ($1, $2, $3, $4, $5, $6, $7)`,
       [tenantId, userId, title, message, type, referenceType, referenceId]
     );
+    console.log(`Notification created: type ${type}, user ${userId}${referenceId ? `, ${referenceType} ${referenceId}` : ''}`);
   } catch (error) { console.error('Create notification error:', error); }
 };
 
@@ -103,6 +104,7 @@ const notifyNewLeadToAdmins = async (tenantId, lead, excludeUserId = null) => {
       `SELECT id FROM users WHERE tenant_id = $1 AND role = 'admin' AND is_active = true${excludeUserId ? ' AND id != $2' : ''}`,
       excludeUserId ? [tenantId, excludeUserId] : [tenantId]
     );
+    if (!admins.rows.length) console.warn(`New lead ${lead.id}: no active admin in tenant ${tenantId} to notify (users with another role, such as super_admin, are not included).`);
     const source = (lead.source || 'manual').replace(/_/g, ' ');
     await Promise.all(admins.rows.map(a =>
       createNotification(tenantId, a.id, 'New lead', `${lead.name} — from ${source}`, 'new_lead', 'lead', lead.id)

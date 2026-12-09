@@ -25,6 +25,8 @@ const withExtras = (row) => ({
   automation_business_hours_enabled: !!row?.settings?.automation_business_hours_enabled,
   automation_business_hours_start: row?.settings?.automation_business_hours_start || '09:00',
   automation_business_hours_end: row?.settings?.automation_business_hours_end || '20:00',
+  calling_hours_start: row?.settings?.calling_hours_start || '09:00',
+  calling_hours_end: row?.settings?.calling_hours_end || '18:00',
   whatsapp_auto_opt_in: !!row?.settings?.whatsapp_auto_opt_in,
   automation_daily_cap_enabled: !!row?.settings?.automation_daily_cap_enabled,
   automation_daily_cap: row?.settings?.automation_daily_cap || 1,
@@ -115,6 +117,18 @@ const updateSettings = async (req, res) => {
         return res.status(422).json({ error: 'The call script must be text of up to 2000 characters.' });
       }
       settingsPatch.call_script = req.body.call_script.trim();
+    }
+    // Recommended calling hours, judged in the LEAD's local time (advisory: the call screen warns, it never blocks).
+    for (const key of ['calling_hours_start', 'calling_hours_end']) {
+      if (req.body[key] === undefined) continue;
+      if (!hhmmPattern.test(req.body[key])) return res.status(422).json({ error: `${key} must be in HH:MM 24-hour format.` });
+      settingsPatch[key] = req.body[key].padStart(5, '0');
+    }
+    if (req.body.calling_hours_start !== undefined || req.body.calling_hours_end !== undefined) {
+      const cur = (await query('SELECT settings FROM tenants WHERE id = $1', [req.tenantId])).rows[0]?.settings || {};
+      const start = settingsPatch.calling_hours_start || cur.calling_hours_start || '09:00';
+      const end = settingsPatch.calling_hours_end || cur.calling_hours_end || '18:00';
+      if (start >= end) return res.status(422).json({ error: 'Calling hours must start before they end.' });
     }
     if (bank_details !== undefined) settingsPatch.bank_details = bank_details;
     if (daily_report_enabled !== undefined) settingsPatch.daily_report_enabled = daily_report_enabled;
