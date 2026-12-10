@@ -16,6 +16,11 @@ exports.overview = handle(async (req, res) => res.json(await services().admin.ov
 exports.upsertAccount = handle(async (req, res) => res.json(await services().admin.upsertAccount({ adminId: req.user.id, tenantId: req.params.tenantId, body: req.body || {} })));
 exports.addNumber = handle(async (req, res) => res.status(201).json(await services().admin.addNumber({ adminId: req.user.id, tenantId: req.params.tenantId, body: req.body || {} })));
 exports.updateNumber = handle(async (req, res) => res.json(await services().admin.updateNumber({ adminId: req.user.id, numberId: req.params.id, body: req.body || {} })));
+// ?refresh=1 asks Telnyx now; otherwise the last scheduled reading.
+exports.platformBalance = handle(async (req, res) => {
+  const svc = services().platformBalance;
+  res.json(req.query.refresh === '1' ? await svc.refresh() : svc.status());
+});
 exports.addRate = handle(async (req, res) => res.status(201).json(await services().admin.addRate({ adminId: req.user.id, body: req.body || {} })));
 
 exports.setRoute = handle(async (req, res) => {

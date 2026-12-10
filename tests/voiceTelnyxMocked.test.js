@@ -100,7 +100,7 @@ test('provider failures are returned as 502 PROVIDER_ERROR, never as the provide
   process.env.VOICE_TELNYX_API_KEY = FAKE_KEY;
   process.env.VOICE_TELNYX_PUBLIC_KEY = Buffer.alloc(32, 7).toString('base64');
   const idx = require('../services/voiceCalling');
-  idx.services = () => ({ tokens: { issue: async () => { throw new ProviderError('Telnyx POST /x failed (401)', { status: 401 }); } } });
+  idx.services = () => ({ platformBalance: { isCallingPaused: async () => false }, tokens: { issue: async () => { throw new ProviderError('Telnyx POST /x failed (401)', { status: 401 }); } } });
   const controller = require('../controllers/voiceCallingController');
   const res = { code: null, body: null, status(c) { this.code = c; return this; }, json(b) { this.body = b; return this; } };
   await controller.token({ user: agent, tenantId: 'T1' }, res);

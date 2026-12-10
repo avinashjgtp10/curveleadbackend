@@ -12,4 +12,5 @@ router.put('/tenants/:tenantId/account', c.upsertAccount);
 router.post('/tenants/:tenantId/numbers', c.addNumber);
 router.put('/numbers/:id', c.updateNumber);
 router.post('/rates', c.addRate);
+router.get('/platform-balance', c.platformBalance);
 module.exports = router;

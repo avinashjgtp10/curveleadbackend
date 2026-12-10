@@ -4,6 +4,7 @@ const { getWorkspaceLocale } = require('../utils/workspaceLocale');
 const { services } = require('../services/voiceCalling');
 const { describeError, where } = require('../services/voiceCalling/errors');
 const { computeVoiceEnabled, validateVoiceConfig, voiceUnavailable } = require('../services/voiceCalling/config');
+const { platformPaused } = require('../services/voiceCalling/platformBalance');
 
 const providerId = () => process.env.VOICE_DEFAULT_PROVIDER || 'telnyx';
 const originCountry = (req) => req.user.tenant_settings?.country || null;
@@ -26,6 +27,8 @@ const accountCurrency = async (tenantId) =>
 
 // Platform keys missing or malformed => placing calls is refused (503) and status reports enabled:false.
 const requireConfigured = () => { if (!validateVoiceConfig().ok) throw voiceUnavailable(); };
+// The platform's Telnyx account is out of money: refuse before reserving wallet funds or minting a login token.
+const requireProviderFunds = async () => { if (await services().platformBalance.isCallingPaused()) throw platformPaused(); };
 
 const serialize = (v) => JSON.parse(JSON.stringify(v, (k, x) => (typeof x === 'bigint' ? x.toString() : x)));
 
@@ -35,16 +38,20 @@ exports.status = handle(async (req, res) => {
   const canCall = await require('../utils/permissions').hasPermission(req.user, 'voice.call');
   const callerIds = a ? (await query(`SELECT phone_number_e164, verification_status FROM voice_phone_numbers WHERE tenant_id=$1 AND provider=$2 AND verification_status='verified'`, [req.tenantId, providerId()])).rows : [];
   const enabled = computeVoiceEnabled({ config: validateVoiceConfig(), account: a, callerIds, canCall });
-  res.json({ enabled, accountStatus: a?.status || 'none', canCall, currency: a?.default_currency || null });
+  // `paused` = calling is set up but temporarily off platform-wide (provider balance). From the last reading only, no provider request.
+  const paused = enabled && services().platformBalance.status().level === 'blocked';
+  res.json({ enabled, paused, accountStatus: a?.status || 'none', canCall, currency: a?.default_currency || null });
 });
 
 exports.token = handle(async (req, res) => {
   requireConfigured();
+  await requireProviderFunds();
   res.json(await services().tokens.issue({ user: req.user, tenantId: req.tenantId }));
 });
 
 exports.authorize = handle(async (req, res) => {
   requireConfigured();
+  await requireProviderFunds();
   const { leadId, recording } = req.body || {};
   if (!leadId || typeof leadId !== 'string') return res.status(400).json({ error: 'leadId is required.' });
   res.json(await services().calls.authorize({ user: req.user, tenantId: req.tenantId, originCountry: originCountry(req), leadId, wantRecording: recording === true }));

@@ -3,6 +3,7 @@
 //   POST /v2/calls/{call_control_id}/actions/hangup hangup (command_id idempotency)
 //   POST /v2/telephony_credentials                  create WebRTC credential (connection_id)
 //   POST /v2/telephony_credentials/{id}/token       login JWT, plain-text body
+//   GET  /v2/balance                                platform account balance (balance, credit_limit, available_credit, currency)
 //   Webhooks: Ed25519 over `${telnyx-timestamp}|${rawBody}`, headers telnyx-signature-ed25519 / telnyx-timestamp
 // NOT implemented (endpoint not verified): getCallDetails. Cost reconciliation must use Telnyx detail
 // records, to be added once verified against the account.
@@ -47,7 +48,16 @@ function createTelnyxProvider(deps = {}) {
   return {
     id: 'telnyx',
     implemented: true,
-    capabilities: { clientToken: true, serverDial: true, hangup: true, callDetails: false, webhookVerification: true },
+    capabilities: { clientToken: true, serverDial: true, hangup: true, callDetails: false, webhookVerification: true, balance: true },
+
+    // The platform's own Telnyx account balance (what Telnyx bills us), not an organization wallet. Telnyx returns decimal strings.
+    async getBalance() {
+      const d = (await call('get', '/balance')).data?.data;
+      const amount = (v) => { const n = Number(v); return v == null || v === '' || !Number.isFinite(n) ? null : n; };
+      const balance = amount(d?.balance);
+      if (balance === null) throw new ProviderError('Telnyx returned no balance.');
+      return { balance, creditLimit: amount(d.credit_limit) ?? 0, availableCredit: amount(d.available_credit) ?? balance, currency: String(d.currency || 'USD') };
+    },
 
     async createClientToken({ account, credentialId }) {
       const connectionId = account.provider_account_reference;

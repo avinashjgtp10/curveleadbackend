@@ -243,6 +243,10 @@ app.listen(PORT, () => {
   const { runVoiceCallingSweep } = require('./jobs/voiceCalling');
   setTimeout(runVoiceCallingSweep, 25 * 1000);
   setInterval(runVoiceCallingSweep, 60 * 1000);
+  // CurveLead Voice: platform Telnyx balance (low-balance emails to super admins, pause calls before Telnyx suspends)
+  const { runPlatformBalanceCheck } = require('./jobs/voiceCalling');
+  setTimeout(runPlatformBalanceCheck, 30 * 1000);
+  setInterval(runPlatformBalanceCheck, 5 * 60 * 1000);
 
   // Ads module jobs (insights sync every 4h, daily token checks) — BullMQ when
   // REDIS_URL is set, otherwise in-process timers.

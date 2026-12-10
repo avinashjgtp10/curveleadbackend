@@ -11,6 +11,7 @@
 // @property {(i:{providerCallId:string, commandId?:string}) => Promise<void>} hangupCall
 // @property {(providerCallId:string) => Promise<Object>} getCallDetails
 // @property {(i:{rawBody:Buffer|string, headers:Object}) => VerifiedVoiceEvent} verifyWebhook  // throws on failure
+// @property {() => Promise<{balance:number, creditLimit:number, availableCredit:number, currency:string}>} [getBalance]  // only when capabilities.balance
 //
 // @typedef {Object} VerifiedVoiceEvent  normalized, provider-neutral
 // @property {string} providerEventId  unique per delivery-of-the-same-event (replay key)
