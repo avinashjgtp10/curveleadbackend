@@ -42,11 +42,12 @@ const nextBusinessWindowStart = (settings, now) => {
 const LEAD_STATE_SQL = `SELECT l.*, COALESCE(st.is_won,false) AS is_won, COALESCE(st.is_lost,false) AS is_lost,
  EXISTS(SELECT 1 FROM lead_followups f WHERE f.tenant_id=l.tenant_id AND f.lead_id=l.id AND lower(f.followup_type)='demo' AND NOT f.is_completed AND f.dismissed_at IS NULL) AS has_demo,
  EXISTS(SELECT 1 FROM lead_followups f WHERE f.tenant_id=l.tenant_id AND f.lead_id=l.id AND lower(f.followup_type) IN ('demo','visit')) AS has_booking,
- (SELECT MAX(sent_at) FROM whatsapp_messages w WHERE w.tenant_id=l.tenant_id AND w.lead_id=l.id AND w.direction='inbound') AS last_inbound
+ (SELECT MAX(sent_at) FROM whatsapp_messages w WHERE w.tenant_id=l.tenant_id AND w.lead_id=l.id AND w.direction='inbound') AS last_inbound,
+ (SELECT MAX(sent_at) FROM whatsapp_messages w WHERE w.tenant_id=l.tenant_id AND w.lead_id=l.id AND w.direction='outbound' AND w.is_automated=true) AS last_automation_outbound
  FROM leads l LEFT JOIN LATERAL (SELECT is_won,is_lost FROM lead_stages WHERE tenant_id=l.tenant_id AND lower(name)=lower(l.stage) LIMIT 1) st ON true
  WHERE l.id=$1 AND l.tenant_id=$2 FOR UPDATE OF l`;
 const enrollmentState = async (client, row) => (await client.query(
- `SELECT e.*, s.stop_conditions,s.is_active AS sequence_active,t.settings AS tenant_settings,t.name AS tenant_name,t.email AS tenant_email
+ `SELECT e.*, s.stop_conditions,s.max_followups,s.is_active AS sequence_active,t.settings AS tenant_settings,t.name AS tenant_name,t.email AS tenant_email
   FROM automation_enrollments e JOIN automation_sequences s ON s.id=e.sequence_id AND s.tenant_id=e.tenant_id
   JOIN tenants t ON t.id=e.tenant_id WHERE e.id=$1 AND e.tenant_id=$2 FOR UPDATE OF e`, [row.enrollment_id || row.id,row.tenant_id])).rows[0];
 const activity = (client, e, title, description) => client.query(
@@ -102,6 +103,11 @@ function createRunner(deps = {}) {
     const settings = lead.tenant_settings || {};
     const steps = (await db.query('SELECT * FROM automation_sequence_steps WHERE sequence_id=$1 AND tenant_id=$2 ORDER BY step_order',[row.sequence_id,row.tenant_id])).rows;
     const step = steps[row.current_step];
+    const sequence = (await db.query('SELECT max_followups FROM automation_sequences WHERE id=$1 AND tenant_id=$2',[row.sequence_id,row.tenant_id])).rows[0];
+    if (row.current_step >= (sequence?.max_followups ?? 30)) {
+     await db.transaction(async client => { await client.query(LEAD_STATE_SQL,[row.lead_id,row.tenant_id]); const e=await enrollmentState(client,row); if(e?.claim_token===token&&e.status==='active') await client.query(`UPDATE automation_enrollments SET status='completed',completed_at=now(),next_send_at=NULL,claim_token=NULL,claim_until=NULL WHERE id=$1`,[e.id]); });
+     continue;
+    }
     if (!step) {
      await db.query(`UPDATE automation_enrollments SET status='blocked',last_error='Current step is missing. Restore the sequence step before retrying.',claim_token=NULL,claim_until=NULL WHERE id=$1 AND claim_token=$2`,[row.id,token]); continue;
     }
@@ -146,7 +152,9 @@ function createRunner(deps = {}) {
      const liveSteps=(await client.query('SELECT * FROM automation_sequence_steps WHERE sequence_id=$1 AND tenant_id=$2 ORDER BY step_order',[e.sequence_id,e.tenant_id])).rows;
      if(e.current_step!==row.current_step || liveSteps[e.current_step]?.id!==step.id){await client.query(`UPDATE automation_send_attempts SET status='ready' WHERE id=$1`,[attempt.id]);await client.query(`UPDATE automation_enrollments SET claim_token=NULL,claim_until=NULL WHERE id=$1`,[e.id]);return;}
      const reason=stopReason(currentLead,e.stop_conditions);
-     if(reason){await client.query(`UPDATE automation_enrollments SET status='cancelled',cancelled_at=now(),cancelled_reason=$2,claim_token=NULL,claim_until=NULL,awaiting_step=NULL WHERE id=$1`,[e.id,reason]);await client.query(`UPDATE automation_send_attempts SET status='ready' WHERE id=$1`,[attempt.id]);return;}
+     const replied=e.stop_conditions?.on_reply!==false && currentLead.last_inbound && currentLead.last_automation_outbound && new Date(currentLead.last_inbound)>new Date(currentLead.last_automation_outbound);
+     if(reason||replied){await client.query(`UPDATE automation_enrollments SET status='cancelled',cancelled_at=now(),cancelled_reason=$2,claim_token=NULL,claim_until=NULL,awaiting_step=NULL WHERE id=$1`,[e.id,reason||'replied']);await client.query(`UPDATE automation_send_attempts SET status='ready' WHERE id=$1`,[attempt.id]);return;}
+     if(e.current_step >= (e.max_followups ?? 30)){await client.query(`UPDATE automation_enrollments SET status='completed',completed_at=now(),next_send_at=NULL,claim_token=NULL,claim_until=NULL WHERE id=$1`,[e.id]);await client.query(`UPDATE automation_send_attempts SET status='ready' WHERE id=$1`,[attempt.id]);return;}
      if(currentLead.ai_paused || currentLead.automation_unresponsive || !e.sequence_active){await client.query(`UPDATE automation_enrollments SET claim_token=NULL,claim_until=NULL WHERE id=$1`,[e.id]);await client.query(`UPDATE automation_send_attempts SET status='ready' WHERE id=$1`,[attempt.id]);return;}
      const liveSettings=e.tenant_settings || {};
      if (!isWithinBusinessHours(liveSettings,new Date())) {await client.query('UPDATE automation_enrollments SET next_send_at=$2,claim_token=NULL,claim_until=NULL WHERE id=$1',[e.id,nextBusinessWindowStart(liveSettings,new Date())]);await client.query(`UPDATE automation_send_attempts SET status='ready' WHERE id=$1`,[attempt.id]);return;}

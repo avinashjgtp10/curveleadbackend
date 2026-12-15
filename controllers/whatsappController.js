@@ -2,7 +2,7 @@ const { ingestLead } = require('../services/leadIngestion');
 const { normalizePhone, phoneDigitVariants } = require('../utils/dataQuality');
 const { getWorkspaceLocale, localeFromSettings, wallTimeToUtc, formatWhen } = require('../utils/workspaceLocale');
 const axios = require('axios');
-const { query } = require('../config/db');
+const { query, transaction } = require('../config/db');
 const { uploadToS3, getPresignedUrl } = require('../config/s3');
 const { sendTextMessage, sendTemplate, sendMediaMessage, listMessageTemplates, describeStatusError } = require('../services/whatsappService');
 const { qualifyLead } = require('../services/groqService');
@@ -567,14 +567,18 @@ const handleWebhook = async (req, res) => {
       const { text: messageText, mediaUrl, messageType } = await resolveInboundContent({ msg, tenantId: lead.tenant_id, assignedTo: lead.assigned_to });
 
       // Claim provider retries and store the inbound message in one atomic statement.
-      const savedInbound=await query(
+      const savedInbound=await transaction(async client => {
+        // Share the runner's lead-first lock order so a reply and a due send are serialized.
+        await client.query('SELECT id FROM leads WHERE id=$1 AND tenant_id=$2 FOR UPDATE',[lead.id,lead.tenant_id]);
+        return client.query(
         `WITH claimed AS (
           INSERT INTO inbound_reply_claims(tenant_id,message_id) VALUES($1,$7)
           ON CONFLICT DO NOTHING RETURNING message_id
         ) INSERT INTO whatsapp_messages(tenant_id,lead_id,direction,message,message_type,media_url,wa_message_id,status,sent_at)
           SELECT $1,$2,'inbound',$3,$4,$5,$6,'delivered',NOW() FROM claimed RETURNING id`,
         [lead.tenant_id,lead.id,messageText,messageType,mediaUrl,waMessageId,`received:${waMessageId}`]
-      );
+        );
+      });
       const routing=isOptOutMessage(messageText) ? {handled:true} : await require('../services/automationReplies').routeSequenceReply({tenantId:lead.tenant_id,leadId:lead.id,messageId:waMessageId,text:messageText,messageAt:msg.timestamp ? new Date(Number(msg.timestamp)*1000) : null});
       if(!savedInbound.rows.length)continue;
 

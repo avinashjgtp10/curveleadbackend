@@ -13,11 +13,13 @@ function createReplyRouter(db = { transaction }) {
    WHERE e.tenant_id=$1 AND e.lead_id=$2 AND e.awaiting_step IS NOT NULL AND s.is_active=true
     AND ($3::uuid IS NULL OR (e.id=$3 AND e.status='human_review'))
     AND e.status IN ('active','blocked','failed','human_review','awaiting_reply') ORDER BY e.enrolled_at FOR UPDATE OF e`,[tenantId,leadId,reviewedEnrollmentId || null])).rows;
-  // Legacy sequences retain automatic stop-on-reply, independently of routing.
-  await client.query(`UPDATE automation_enrollments e SET status='cancelled',cancelled_at=now(),cancelled_reason='replied',claim_token=NULL,claim_until=NULL
+  // Stop only when an inbound message follows an automated outbound. An initial
+  // WhatsApp enquiry can create/enrol a lead and must not cancel its first step.
+  const repliedAfterAutomation=lead.last_inbound&&lead.last_automation_outbound&&new Date(lead.last_inbound)>new Date(lead.last_automation_outbound);
+  if(repliedAfterAutomation)await client.query(`UPDATE automation_enrollments e SET status='cancelled',cancelled_at=now(),cancelled_reason='replied',claim_token=NULL,claim_until=NULL
    FROM automation_sequences s WHERE s.id=e.sequence_id AND s.tenant_id=e.tenant_id AND e.tenant_id=$1 AND e.lead_id=$2
-   AND e.status IN ('active','blocked','failed','awaiting_reply') AND COALESCE((s.stop_conditions->>'on_reply')::boolean,true)
-   AND NOT EXISTS(SELECT 1 FROM automation_sequence_steps st WHERE st.sequence_id=s.id AND st.tenant_id=s.tenant_id AND jsonb_array_length(st.reply_routes)>0)`,[tenantId,leadId]);
+   AND e.status IN ('active','blocked','failed','uncertain','human_review','awaiting_reply') AND COALESCE((s.stop_conditions->>'on_reply')::boolean,true)
+   AND e.awaiting_step IS NULL`,[tenantId,leadId]);
   if(!pending.length){await record('no_question');return {handled:false};}
   const review=async(reason)=>{
    await client.query(`UPDATE automation_enrollments SET status='human_review',last_error=$3,claim_token=NULL,claim_until=NULL WHERE tenant_id=$1 AND id=ANY($2::uuid[])`,[tenantId,pending.map(e=>e.id),reason]);

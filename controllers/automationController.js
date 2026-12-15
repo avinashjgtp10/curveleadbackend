@@ -96,8 +96,8 @@ const createSequence = async (req, res) => {
     const sequenceId = await transaction(async (client) => {
       await validateTargets(client,req.tenantId,steps);
       const result = await client.query(
-        `INSERT INTO automation_sequences (tenant_id, name, description,stop_conditions,is_active) VALUES ($1,$2,$3,$4,$5) RETURNING id`,
-        [req.tenantId, name.trim(), description || null,JSON.stringify(req.body.stop_conditions || {on_reply:true,demo_booked:false,customer_converted:false}),req.body.is_active === true]
+        `INSERT INTO automation_sequences (tenant_id, name, description,stop_conditions,is_active,max_followups) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
+        [req.tenantId, name.trim(), description || null,JSON.stringify(req.body.stop_conditions || {on_reply:true,demo_booked:false,customer_converted:false}),req.body.is_active === true,req.body.max_followups ?? 30]
       );
       const id = result.rows[0].id;
       await saveSteps(client, req.tenantId, id, steps);
@@ -110,8 +110,9 @@ const createSequence = async (req, res) => {
 
 const updateSequence = async (req, res) => {
   try {
-    const { name, description, is_active, steps } = req.body;
+    const { name, description, is_active, steps, max_followups } = req.body;
     const stepErr = steps !== undefined && stepsError(req.body, req.tenantId);
+    if (max_followups !== undefined && (!Number.isInteger(max_followups) || max_followups < 1 || max_followups > 30)) return res.status(422).json({ error: 'Maximum follow-ups must be an integer from 1 to 30.' });
     if (req.body.stop_conditions && Object.entries(req.body.stop_conditions).some(([k,v])=>!['on_reply','demo_booked','customer_converted'].includes(k)||typeof v!=='boolean'))return res.status(422).json({error:'Invalid stop conditions.'});
     if (stepErr) return res.status(422).json({ error: stepErr });
 
@@ -123,10 +124,15 @@ const updateSequence = async (req, res) => {
       await client.query(
         `UPDATE automation_sequences
          SET name = COALESCE($1, name), description = COALESCE($2, description),
-             is_active = COALESCE($3, is_active),stop_conditions=COALESCE($5::jsonb,stop_conditions), updated_at = NOW()
+             is_active = COALESCE($3, is_active),stop_conditions=COALESCE($5::jsonb,stop_conditions),
+             max_followups=COALESCE($6,max_followups), updated_at = NOW()
          WHERE id = $4`,
-        [name ?? null, description ?? null, is_active ?? null, req.params.id,req.body.stop_conditions ? JSON.stringify(req.body.stop_conditions) : null]
+        [name ?? null, description ?? null, is_active ?? null, req.params.id,req.body.stop_conditions ? JSON.stringify(req.body.stop_conditions) : null,max_followups ?? null]
       );
+      if (req.body.cancel_active_enrollments === true && is_active === false) {
+        await client.query(`UPDATE automation_enrollments SET status='cancelled',cancelled_at=now(),cancelled_reason='manual_cancel',claim_token=NULL,claim_until=NULL,awaiting_step=NULL
+          WHERE tenant_id=$1 AND sequence_id=$2 AND status IN ('active','blocked','failed','uncertain','human_review','awaiting_reply')`, [req.tenantId, req.params.id]);
+      }
       if (steps !== undefined) await saveSteps(client, req.tenantId, req.params.id, steps);
     });
 

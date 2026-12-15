@@ -46,6 +46,7 @@ function templatePlan(step, templates, lead, media) {
   return { template, parameters, message, language: template.language };
 }
 function validateSequence(body) {
+  if (body.max_followups !== undefined && (!Number.isInteger(body.max_followups) || body.max_followups < 1 || body.max_followups > 30)) return 'Maximum follow-ups must be an integer from 1 to 30.';
   if (body.stop_conditions && (typeof body.stop_conditions !== 'object' || Array.isArray(body.stop_conditions) || Object.entries(body.stop_conditions).some(([k,v]) => !['on_reply','demo_booked','customer_converted'].includes(k) || typeof v !== 'boolean'))) return 'Invalid stop conditions.';
   if (!Array.isArray(body.steps) || !body.steps.length || body.steps.length > 30) return 'A sequence needs 1–30 steps.';
   let questions = 0;
