@@ -56,7 +56,10 @@ test('accepted by Expo, receipt ok: reported as delivered, and the whole token i
   const id = await sentTest(user);
   const view = await push.getPushTest(id, user);
   assert.equal(view.devices[0].ticket, 'ok');
+  assert.equal(view.devices[0].ticket_id, 'ticket-1');
+  assert.deepEqual(view.devices[0].ticket_response, ticket);
   assert.equal(view.devices[0].receipt, 'ok');
+  assert.deepEqual(view.devices[0].receipt_response, receipt);
   assert.match(view.summary, /DELIVERED/);
   assert.equal(JSON.stringify(view).includes('SECRET'), false);
   assert.equal(view.devices[0].token_hint, '...' + TOKEN.slice(-6));
@@ -69,6 +72,7 @@ test('Google refuses (MismatchSenderId): the summary names the code and the fix'
   const user = freshUser();
   const view = await push.getPushTest(await sentTest(user), user);
   assert.equal(view.devices[0].receipt_error, 'MismatchSenderId');
+  assert.deepEqual(view.devices[0].receipt_response, receipt);
   assert.match(view.summary, /MismatchSenderId/);
   assert.match(view.summary, /Firebase project/);
 });
@@ -90,8 +94,10 @@ test('Expo rejects the token (DeviceNotRegistered): reported, and the token is N
   const view = await push.getPushTest(await sentTest(user), user);
   assert.equal(view.devices[0].ticket, 'error');
   assert.equal(view.devices[0].ticket_error, 'DeviceNotRegistered');
+  assert.equal(view.devices[0].ticket_response.details.error, 'DeviceNotRegistered');
   assert.match(view.summary, /Re-register/);
   assert.equal(JSON.stringify(view).includes('SECRET'), false);
+  assert.equal(JSON.stringify(view).includes(TOKEN), false);
   assert.equal(calls.some((c) => /^\s*(DELETE|INSERT|UPDATE)\b/i.test(c.sql)), false);
 });
 

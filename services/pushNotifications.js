@@ -6,9 +6,7 @@ const EXPO_PUSH_URL = 'https://exp.host/--/api/v2/push/send';
 const EXPO_RECEIPTS_URL = 'https://exp.host/--/api/v2/push/getReceipts';
 // Expo only knows the real outcome (FCM/APNs accepted it or not) in the receipt, a few minutes after the ticket.
 const RECEIPT_MIN_AGE_MS = 2 * 60 * 1000;
-const RECEIPT_MAX_AGE_MS = 30 * 60 * 1000; // give up on receipts Expo never returns (they are only kept 24h anyway)
 const RECEIPT_CHUNK = 1000;
-const MAX_PENDING_RECEIPTS = 20000;
 const EXPO_CHUNK = 100;
 // Notifications older than this are never pushed (e.g. created while the server was down) - a "new lead" alert an hour late is noise.
 const MAX_AGE_MINUTES = 15;
@@ -18,6 +16,14 @@ const isExpoToken = (token) => typeof token === 'string' && /^Expo(nent)?PushTok
 
 // Expo's messages often quote the whole push token ("ExponentPushToken[...]" is not a valid...). A token is a delivery address, so it never goes in the logs.
 const redact = (text) => String(text || '').replace(/Expo(nent)?PushToken\[[^\]]*\]/g, '[token]');
+const tokenFingerprint = (token) => require('crypto').createHash('sha256').update(String(token)).digest('hex').slice(0, 12);
+const redactObject = (value) => {
+  if (typeof value === 'string') return redact(value);
+  if (Array.isArray(value)) return value.map(redactObject);
+  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, redactObject(item)]));
+  return value;
+};
+const safeJson = (value) => JSON.stringify(redactObject(value));
 
 const expoHeaders = () => {
   const headers = { 'Content-Type': 'application/json', Accept: 'application/json' };
@@ -99,10 +105,6 @@ const sendGrouped = async (messages, allowSplit = true) => {
   return tickets;
 };
 
-// Tickets Expo accepted, waiting for their receipt. Kept in memory: after a server restart the pending ones are
-// simply not checked (the push itself is unaffected).
-const pendingReceipts = []; // { id, token, notificationId, at }
-
 // What each receipt error means and what to do about it - logged so it is obvious why a phone got nothing.
 const RECEIPT_ERROR_HINTS = {
   InvalidCredentials: 'FCM/APNs credentials are missing or wrong for this app. Upload the FCM V1 service-account key (Android) / push key (iOS) to Expo: run `eas credentials`.',
@@ -117,26 +119,35 @@ const RECEIPT_ERROR_HINTS = {
  * whether Google/Apple accepted it. Never throws: a failure here must not affect sending.
  */
 const checkPendingReceipts = async () => {
-  const now = Date.now();
-  const due = pendingReceipts.filter((entry) => now - entry.at >= RECEIPT_MIN_AGE_MS);
+  const due = (await query(
+    `SELECT id, notification_id, token, ticket_id, platform FROM push_notification_deliveries
+     WHERE status = 'receipt_pending' AND sent_at <= NOW() - ($1 || ' milliseconds')::interval
+     ORDER BY sent_at ASC LIMIT 1000`, [String(RECEIPT_MIN_AGE_MS)]
+  )).rows;
   if (!due.length) return { checked: 0, failed: 0 };
-
   let failed = 0;
-  const finished = new Set();
   const deadTokens = [];
+  const notificationIds = new Set();
   for (let start = 0; start < due.length; start += RECEIPT_CHUNK) {
     const chunk = due.slice(start, start + RECEIPT_CHUNK);
     try {
-      const response = await axios.post(EXPO_RECEIPTS_URL, { ids: chunk.map((entry) => entry.id) }, { timeout: 30000, headers: expoHeaders() });
+      const response = await axios.post(EXPO_RECEIPTS_URL, { ids: chunk.map((entry) => entry.ticket_id) }, { timeout: 30000, headers: expoHeaders() });
       const receipts = response.data?.data || {};
       for (const entry of chunk) {
-        const receipt = receipts[entry.id];
-        if (!receipt) continue; // not ready yet - asked again next time, until RECEIPT_MAX_AGE_MS
-        finished.add(entry.id);
-        if (receipt.status === 'ok') { console.log(`Push receipt ok (delivered to Google/Apple) for notification ${entry.notificationId}, token ${entry.token.slice(0, 24)}...`); continue; }
+        const receipt = receipts[entry.ticket_id];
+        if (!receipt) continue; // not ready yet; retained durably for the next receipt poll
+        notificationIds.add(entry.notification_id);
+        const status = receipt.status === 'ok' ? 'delivered' : (receipt.details?.error === 'DeviceNotRegistered' ? 'permanent_failure' : 'retryable');
+        await query(
+          `UPDATE push_notification_deliveries SET status = $2, receipt_error = $3, receipt_response = $4::jsonb,
+             next_retry_at = CASE WHEN $2 = 'retryable' THEN NOW() + INTERVAL '1 minute' ELSE NULL END,
+             receipt_checked_at = NOW(), updated_at = NOW() WHERE id = $1`,
+          [entry.id, status, receipt.status === 'ok' ? null : (receipt.details?.error || 'unknown'), safeJson(receipt)]
+        );
+        if (receipt.status === 'ok') { console.log(`Push receipt ok for notification ${entry.notification_id}, device ${tokenFingerprint(entry.token)} (${entry.platform || 'unknown'})`); continue; }
         failed += 1;
         const code = receipt.details?.error || 'unknown';
-        console.error(`Push delivery failed (${code}) for notification ${entry.notificationId}, token ${entry.token.slice(0, 24)}...${entry.project ? ` [project ${entry.project}]` : ''}: ${redact(receipt.message)} ${RECEIPT_ERROR_HINTS[code] ? `-> ${RECEIPT_ERROR_HINTS[code]}` : ''}`.trim());
+        console.error(`Push receipt error notification=${entry.notification_id} device=${tokenFingerprint(entry.token)} platform=${entry.platform || 'unknown'} ticket=${entry.ticket_id} receipt_error=${code}: ${safeJson(receipt)} ${RECEIPT_ERROR_HINTS[code] || ''}`.trim());
         if (code === 'DeviceNotRegistered') deadTokens.push(entry.token);
       }
     } catch (error) {
@@ -144,12 +155,25 @@ const checkPendingReceipts = async () => {
       console.error(`Push receipt check failed (HTTP ${info.status || 'n/a'}, ${info.code || 'no code'}; will retry): ${redact(info.message)}`);
     }
   }
-  // Drop the finished ones and the ones Expo never answered for.
-  for (let i = pendingReceipts.length - 1; i >= 0; i -= 1) {
-    if (finished.has(pendingReceipts[i].id) || now - pendingReceipts[i].at > RECEIPT_MAX_AGE_MS) pendingReceipts.splice(i, 1);
-  }
   if (deadTokens.length) await query('DELETE FROM push_tokens WHERE token = ANY($1::text[])', [deadTokens]).catch(() => {});
-  return { checked: finished.size, failed };
+  if (notificationIds.size) await finalizePushNotifications([...notificationIds]);
+  return { checked: notificationIds.size, failed };
+};
+
+// A notification stays claimed while any accepted Expo ticket awaits a receipt. Retryable devices
+// release the claim; successful and permanently invalid devices are never sent again.
+const finalizePushNotifications = async (ids) => {
+  if (!ids.length) return;
+  await query(
+    `UPDATE notifications n SET
+       pushed_at = CASE WHEN EXISTS (
+         SELECT 1 FROM push_notification_deliveries d WHERE d.notification_id = n.id AND d.status IN ('receipt_pending', 'retryable')
+       ) THEN NULL ELSE NOW() END,
+       push_claimed_at = CASE WHEN EXISTS (
+         SELECT 1 FROM push_notification_deliveries d WHERE d.notification_id = n.id AND d.status = 'receipt_pending'
+       ) THEN NOW() ELSE NULL END
+     WHERE n.id = ANY($1::uuid[])`, [ids]
+  );
 };
 
 /**
@@ -159,13 +183,23 @@ const checkPendingReceipts = async () => {
  */
 const dispatchPendingPushes = async () => {
   const claimed = await query(
-    `UPDATE notifications SET pushed_at = NOW()
+    `UPDATE notifications SET push_claimed_at = NOW()
      WHERE id IN (
        SELECT id FROM notifications
-       WHERE pushed_at IS NULL AND created_at > NOW() - ($1 || ' minutes')::interval
+       WHERE pushed_at IS NULL
+         AND (push_claimed_at IS NULL OR push_claimed_at < NOW() - INTERVAL '10 minutes')
+         AND (created_at > NOW() - ($1 || ' minutes')::interval OR EXISTS (
+           SELECT 1 FROM push_notification_deliveries d WHERE d.notification_id = notifications.id AND d.status = 'retryable'
+             AND (d.next_retry_at IS NULL OR d.next_retry_at <= NOW())
+         ))
          -- A user with no registered phone is left unclaimed (not marked as pushed), so the push still goes out if the
          -- phone registers within MAX_AGE_MINUTES instead of being lost for good.
-         AND EXISTS (SELECT 1 FROM push_tokens pt WHERE pt.user_id = notifications.user_id)
+         AND EXISTS (
+           SELECT 1 FROM push_tokens pt WHERE pt.user_id = notifications.user_id
+             AND RIGHT(pt.token, 1) = ']'
+             AND ((pt.token LIKE 'ExpoPushToken[%]%' AND pt.token <> 'ExpoPushToken[]')
+               OR (pt.token LIKE 'ExponentPushToken[%]%' AND pt.token <> 'ExponentPushToken[]'))
+         )
        ORDER BY created_at ASC LIMIT $2
        FOR UPDATE SKIP LOCKED
      )
@@ -185,12 +219,12 @@ const dispatchPendingPushes = async () => {
     [userIds]
   )).rows;
   const unreadByUser = new Map(unreadRows.map((row) => [row.user_id, row.unread]));
-  const tokenRows = (await query('SELECT token, user_id FROM push_tokens WHERE user_id = ANY($1::uuid[])', [userIds])).rows;
+  const tokenRows = (await query('SELECT token, user_id, platform FROM push_tokens WHERE user_id = ANY($1::uuid[])', [userIds])).rows;
   const tokensByUser = new Map();
   for (const row of tokenRows) {
     if (!isExpoToken(row.token)) continue;
     if (!tokensByUser.has(row.user_id)) tokensByUser.set(row.user_id, []);
-    tokensByUser.get(row.user_id).push(row.token);
+    tokensByUser.get(row.user_id).push({ token: row.token, platform: row.platform || null });
   }
   // The rows were already claimed above, so a user with no registered phone loses these pushes for good - say so, because
   // otherwise "nothing arrives" leaves no trace in the logs at all.
@@ -225,9 +259,9 @@ const dispatchPendingPushes = async () => {
       type: row.type,
       ...(lead ? { lead_id: lead.id, lead_name: lead.name, lead_phone: lead.phone, lead_stage: lead.stage } : {}),
     };
-    for (const token of tokensByUser.get(row.user_id) || []) {
+    for (const device of tokensByUser.get(row.user_id) || []) {
+      const token = device.token;
       messageNotificationIds.push(row.id);
-      console.log(`Push queued: notification ${row.id} (${row.type}) -> user ${row.user_id}, token ${token.slice(0, 24)}...`);
       messages.push({
         to: token,
         title: row.title,
@@ -241,41 +275,74 @@ const dispatchPendingPushes = async () => {
     }
   }
   if (skipped.length) console.log(`Push not sent for ${skipped.length} notification(s) because of the user's settings: ${skipped.join(', ')}`);
-  if (!messages.length) return 0;
+  if (!messages.length) {
+    const readyToFinalize = claimed.rows.filter((row) => (tokensByUser.get(row.user_id) || []).length);
+    const withoutDevice = claimed.rows.filter((row) => !(tokensByUser.get(row.user_id) || []).length);
+    if (readyToFinalize.length) await query('UPDATE notifications SET pushed_at = NOW(), push_claimed_at = NULL WHERE id = ANY($1::uuid[])', [readyToFinalize.map((r) => r.id)]);
+    if (withoutDevice.length) await query('UPDATE notifications SET push_claimed_at = NULL WHERE id = ANY($1::uuid[])', [withoutDevice.map((r) => r.id)]);
+    return 0;
+  }
 
   let sent = 0;
   const deadTokens = [];
-  const deliveredIds = new Set(); // notifications that reached at least one phone
-  const failedIds = new Set(); // notifications with a request-level failure (Expo unreachable / batch rejected)
-  const tickets = await sendGrouped(messages);
+  const byToken = new Map();
+  const notificationIds = [...new Set(messageNotificationIds)];
+  const priorRows = (await query(
+    `SELECT notification_id, token, status, next_retry_at FROM push_notification_deliveries
+     WHERE notification_id = ANY($1::uuid[])`, [notificationIds]
+  )).rows;
+  for (const row of priorRows) byToken.set(`${row.notification_id}:${row.token}`, row);
+  const eligibleMessages = [];
+  const eligibleIndexes = [];
   messages.forEach((message, index) => {
+    const prior = byToken.get(`${messageNotificationIds[index]}:${message.to}`);
+    if (prior && ['delivered', 'receipt_pending', 'permanent_failure'].includes(prior.status)) return;
+    if (prior?.status === 'retryable' && prior.next_retry_at && new Date(prior.next_retry_at).getTime() > Date.now()) return;
+    eligibleMessages.push(message); eligibleIndexes.push(index);
+  });
+  const tickets = eligibleMessages.length ? await sendGrouped(eligibleMessages) : [];
+  for (let index = 0; index < eligibleMessages.length; index += 1) {
+    const message = eligibleMessages[index];
+    const originalIndex = eligibleIndexes[index];
     const ticket = tickets[index];
-    const notificationId = messageNotificationIds[index];
-    const tokenLabel = `${String(message.to).slice(0, 24)}...`;
+    const notificationId = messageNotificationIds[originalIndex];
+    const tokenHash = tokenFingerprint(message.to);
+    const platform = (tokenRows.find((row) => row.token === message.to) || {}).platform || null;
+    let status = 'retryable';
+    let errorCode = ticket?.details?.error || (ticket?.requestFailed ? 'RequestFailed' : 'unknown');
     if (ticket?.status === 'ok') {
       sent += 1;
-      deliveredIds.add(notificationId);
-      if (ticket.id && pendingReceipts.length < MAX_PENDING_RECEIPTS) {
-        pendingReceipts.push({ id: ticket.id, token: message.to, notificationId, project: projectByToken.get(message.to), at: Date.now() });
-      }
-    } else if (ticket?.requestFailed) {
-      failedIds.add(notificationId);
+      if (ticket.id) status = 'receipt_pending';
+      else errorCode = 'MissingTicketId';
     } else if (ticket?.details?.error === 'DeviceNotRegistered') {
+      status = 'permanent_failure';
       deadTokens.push(message.to);
-      console.warn(`Push token removed (Expo: DeviceNotRegistered) for notification ${notificationId}, token ${tokenLabel}: ${redact(ticket.message)} The app registers it again the next time it is opened.`);
-    } else {
-      const code = ticket?.details?.error || 'unknown';
-      console.error(`Push rejected (${code}) for notification ${notificationId}, token ${tokenLabel}${projectByToken.get(message.to) ? ` [project ${projectByToken.get(message.to)}]` : ''}: ${redact(ticket?.message) || 'no ticket returned'} ${RECEIPT_ERROR_HINTS[code] ? `-> ${RECEIPT_ERROR_HINTS[code]}` : ''}`.trim());
     }
-  });
-  // Put back only notifications that reached nobody, so the next tick retries them (they stop being retried after
-  // MAX_AGE_MINUTES). One that already reached some phones is not repeated - that would double-notify those phones.
-  const retryIds = [...failedIds].filter((id) => !deliveredIds.has(id));
-  if (retryIds.length) await query('UPDATE notifications SET pushed_at = NULL WHERE id = ANY($1::uuid[])', [retryIds]).catch(() => {});
+    await query(
+      `INSERT INTO push_notification_deliveries
+         (notification_id, token, platform, ticket_id, status, ticket_error, ticket_response, attempt_count, next_retry_at, sent_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, 1, CASE WHEN $5 = 'retryable' THEN NOW() + INTERVAL '1 minute' ELSE NULL END, NOW(), NOW())
+       ON CONFLICT (notification_id, token) DO UPDATE SET
+         platform = EXCLUDED.platform, ticket_id = EXCLUDED.ticket_id, status = EXCLUDED.status,
+         ticket_error = EXCLUDED.ticket_error, receipt_error = NULL, ticket_response = EXCLUDED.ticket_response,
+         receipt_response = NULL, attempt_count = push_notification_deliveries.attempt_count + 1,
+         next_retry_at = CASE WHEN EXCLUDED.status = 'retryable'
+           THEN NOW() + make_interval(mins => LEAST(60, power(2, push_notification_deliveries.attempt_count)::int)) ELSE NULL END,
+         sent_at = NOW(), receipt_checked_at = NULL, updated_at = NOW()`,
+      [notificationId, message.to, platform, status === 'receipt_pending' ? ticket.id : null, status, status === 'retryable' || status === 'permanent_failure' ? errorCode : null, safeJson(ticket || {})]
+    );
+    if (status === 'retryable' || status === 'permanent_failure') {
+      console.error(`Push ticket error notification=${notificationId} device=${tokenHash} platform=${platform || 'unknown'} ticket_error=${errorCode}: ${safeJson(ticket || {})}`);
+    }
+  }
+  if (deadTokens.length) await query('DELETE FROM push_tokens WHERE token = ANY($1::text[])', [deadTokens]).catch(() => {});
+  // Tickets in receipt_pending keep the row claimed. Errors release it; successful devices are
+  // excluded by the ledger on the next attempt, preventing duplicate pushes to those devices.
+  const allIds = [...new Set(claimed.rows.map((r) => r.id))];
+  if (allIds.length) await finalizePushNotifications(allIds);
 
   console.log(`Push dispatch: ${claimed.rows.length} notification(s) claimed, ${messages.length} message(s) sent to Expo, ${sent} accepted.`);
-  // The phone uninstalled the app or turned notifications off for good - stop sending to that token.
-  if (deadTokens.length) await query('DELETE FROM push_tokens WHERE token = ANY($1::text[])', [deadTokens]).catch(() => {});
+  // DeviceNotRegistered tokens were removed above; their ledger rows remain for diagnostics.
   return sent;
 };
 
@@ -330,11 +397,14 @@ const runTestSend = async (test) => {
   valid.forEach((device, i) => {
     const ticket = tickets[i];
     device.project = projectByToken.get(device.token) || null;
-    if (ticket?.status === 'ok') { device.ticket = 'ok'; device.ticketId = ticket.id || null; device.receipt = 'pending'; }
+    device.ticketResponse = redactObject(ticket || null);
+    if (ticket?.status === 'ok' && ticket.id) { device.ticket = 'ok'; device.ticketId = ticket.id; device.receipt = 'pending'; }
+    else if (ticket?.status === 'ok') { device.ticket = 'error'; device.ticketError = 'MissingTicketId'; device.receipt = 'not_requested'; }
     else {
       device.ticket = 'error';
       device.ticketError = ticket?.details?.error || (ticket?.requestFailed ? 'RequestFailed' : 'unknown');
       device.ticketMessage = redact(ticket?.message) || null;
+      console.error(`Push test ticket error device=${tokenFingerprint(device.token)} platform=${device.platform || 'unknown'} ticket_error=${device.ticketError}: ${safeJson(ticket || {})}`);
     }
   });
   test.state = 'sent';
@@ -371,8 +441,12 @@ const refreshTestReceipts = async (test) => {
     for (const device of pending) {
       const receipt = receipts[device.ticketId];
       if (!receipt) continue;
+      device.receiptResponse = redactObject(receipt);
       if (receipt.status === 'ok') device.receipt = 'ok';
-      else { device.receipt = 'error'; device.receiptError = receipt.details?.error || 'unknown'; device.receiptMessage = redact(receipt.message) || null; }
+      else {
+        device.receipt = 'error'; device.receiptError = receipt.details?.error || 'unknown'; device.receiptMessage = redact(receipt.message) || null;
+        console.error(`Push test receipt error device=${tokenFingerprint(device.token)} platform=${device.platform || 'unknown'} ticket=${device.ticketId} receipt_error=${device.receiptError}: ${safeJson(receipt)}`);
+      }
     }
   } catch (error) { test.receiptCheckError = redact(expoErrorOf(error).message); }
 };
@@ -405,12 +479,14 @@ const getPushTest = async (id, userId) => {
     id: test.id, state: test.state, summary: plainSummary(test), receipt_check_error: test.receiptCheckError || null,
     devices: test.devices.map((d) => ({
       token_hint: d.hint, platform: d.platform, registered_at: d.registeredAt, valid_token: d.valid, expo_project: d.project || null,
-      ticket: d.ticket || null, ticket_error: d.ticketError || null, receipt: d.receipt || null, receipt_error: d.receiptError || null,
+      ticket: d.ticket || null, ticket_id: d.ticketId || null, ticket_error: d.ticketError || null,
+      ticket_response: d.ticketResponse || null, receipt: d.receipt || null, receipt_error: d.receiptError || null,
+      receipt_response: d.receiptResponse || null,
     })),
   };
 };
 
 module.exports = {
-  sendGrouped, _projectByToken: projectByToken, dispatchPendingPushes, runPushDispatcher, checkPendingReceipts, isExpoToken, _pendingReceipts: pendingReceipts,
+  sendGrouped, _projectByToken: projectByToken, dispatchPendingPushes, runPushDispatcher, checkPendingReceipts, isExpoToken,
   startPushTest, getPushTest, _pushTests: pushTests, _lastTestAt: lastTestAt,
 };

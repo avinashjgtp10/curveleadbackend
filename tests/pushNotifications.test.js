@@ -78,23 +78,112 @@ test('an invalid token only fails its own ticket', async () => {
   assert.equal(tickets[1].details.error, 'DeviceNotRegistered');
 });
 
-test('dispatchPendingPushes: delivers both projects, retries only undelivered notifications, deletes nothing on request failure', async () => {
+test('dispatch retries failed devices and skips devices with an accepted ticket', async () => {
   installExpo(); push._projectByToken.clear(); failProject = '@adi1604s-team/app'; calls.length = 0;
   const logs = []; const origErr = console.error; console.error = (...a) => logs.push(a.join(' '));
-  handler = (sql) => {
-    if (sql.startsWith('UPDATE notifications SET pushed_at = NOW()')) return { rows: [
-      { id: 'n1', user_id: 'u1', title: 'a', message: 'm', type: 'new_lead', reference_type: null, reference_id: null },
-      { id: 'n2', user_id: 'u2', title: 'b', message: 'm', type: 'new_lead', reference_type: null, reference_id: null }] };
-    if (sql.includes('FROM users')) return { rows: [{ id: 'u1', settings: {} }, { id: 'u2', settings: {} }] };
+  const ledger = [];
+  const notifications = [{ id: 'n1', user_id: 'u1', title: 'a', message: 'm', type: 'new_lead', reference_type: null, reference_id: null }];
+  const deviceRows = [{ token: OLD, user_id: 'u1', platform: 'android' }, { token: NEW, user_id: 'u1', platform: 'ios' }];
+  handler = (sql, params) => {
+    if (sql.includes('UPDATE notifications SET push_claimed_at')) return { rows: notifications };
+    if (sql.includes('FROM users')) return { rows: [{ id: 'u1', settings: {} }] };
     if (sql.includes('COUNT(*)')) return { rows: [] };
-    if (sql.includes('FROM push_tokens')) return { rows: [{ token: OLD, user_id: 'u1' }, { token: NEW, user_id: 'u2' }] };
+    if (sql.includes('SELECT token, user_id, platform FROM push_tokens')) return { rows: deviceRows };
+    if (sql.includes('SELECT notification_id, token, status, next_retry_at FROM push_notification_deliveries')) return { rows: ledger.map((d) => ({ notification_id: d.notification_id, token: d.token, status: d.status, next_retry_at: d.next_retry_at })) };
+    if (sql.includes('INSERT INTO push_notification_deliveries')) {
+      const [notification_id, token, platform, ticket_id, status, ticket_error] = params;
+      const old = ledger.find((d) => d.notification_id === notification_id && d.token === token);
+      const next_retry_at = status === 'retryable' ? new Date(Date.now() + 60_000) : null;
+      if (old) Object.assign(old, { platform, ticket_id, status, ticket_error, next_retry_at });
+      else ledger.push({ notification_id, token, platform, ticket_id, status, ticket_error, next_retry_at });
+      return { rows: [] };
+    }
+    if (sql.includes('UPDATE notifications n SET') || sql.includes('DELETE FROM push_tokens')) return { rows: [] };
     return { rows: [] };
   };
   let sent;
-  try { sent = await push.dispatchPendingPushes(); } finally { console.error = origErr; failProject = null; }
-  assert.equal(sent, 1); // the new-project phone got it
-  const retry = calls.find((c) => c.sql.includes('pushed_at = NULL'));
-  assert.deepEqual(retry.params, [['n1']]); // only the old-project notification goes back in the queue
+  try {
+    sent = await push.dispatchPendingPushes();
+    assert.equal(sent, 1);
+    assert.equal(ledger.find((d) => d.token === OLD).status, 'retryable');
+    assert.equal(ledger.find((d) => d.token === NEW).status, 'receipt_pending');
+    failProject = null; calls.length = 0; posts = [];
+    sent = await push.dispatchPendingPushes();
+    assert.equal(sent, 0, 'retry backoff prevents an immediate repeat');
+    assert.deepEqual(posts, []);
+    ledger.find((d) => d.token === OLD).next_retry_at = new Date(Date.now() - 1000);
+    calls.length = 0;
+    sent = await push.dispatchPendingPushes();
+  } finally { console.error = origErr; failProject = null; }
+  assert.equal(sent, 1);
+  assert.equal(ledger.find((d) => d.token === OLD).status, 'receipt_pending');
+  assert.equal(ledger.find((d) => d.token === NEW).status, 'receipt_pending');
+  assert.ok(posts.every((batch) => !batch.includes(NEW)), 'the accepted device is not sent again');
   assert.equal(calls.some((c) => c.sql.includes('DELETE FROM push_tokens')), false);
-  assert.ok(logs.some((l) => l.includes('HTTP 500') && l.includes('INTERNAL')));
+  assert.ok(logs.some((l) => l.includes('ticket_error=INTERNAL')));
+  assert.equal(JSON.stringify(logs).includes(OLD), false, 'device tokens are not logged');
+});
+
+test('receipt errors survive a service restart and retry only that device', async () => {
+  const ledger = [{ id: 'd1', notification_id: 'n1', token: OLD, platform: 'android', ticket_id: 'ticket-old', status: 'receipt_pending' }];
+  const notification = { id: 'n1', user_id: 'u1', title: 'a', message: 'm', type: 'new_lead', reference_type: null, reference_id: null };
+  calls.length = 0; posts = [];
+  axios.post = async (url, body) => {
+    if (url.includes('/getReceipts')) return { data: { data: { 'ticket-old': { status: 'error', message: 'FCM unavailable', details: { error: 'InvalidCredentials' } } } } };
+    posts.push(body.map((m) => m.to));
+    return { data: { data: [{ status: 'ok', id: 'ticket-retry' }] } };
+  };
+  handler = (sql, params) => {
+    if (sql.includes("WHERE status = 'receipt_pending'")) return { rows: ledger.filter((d) => d.status === 'receipt_pending') };
+    if (sql.includes('UPDATE push_notification_deliveries SET status')) {
+      const row = ledger.find((d) => d.id === params[0]);
+      Object.assign(row, { status: params[1], receipt_error: params[2], receipt_response: params[3] });
+      return { rows: [] };
+    }
+    if (sql.includes('UPDATE notifications n SET')) return { rows: [] };
+    if (sql.includes('UPDATE notifications SET push_claimed_at')) return { rows: [notification] };
+    if (sql.includes('FROM users')) return { rows: [{ id: 'u1', settings: {} }] };
+    if (sql.includes('COUNT(*)')) return { rows: [] };
+    if (sql.includes('SELECT token, user_id, platform FROM push_tokens')) return { rows: [{ token: OLD, user_id: 'u1', platform: 'android' }] };
+    if (sql.includes('SELECT notification_id, token, status FROM push_notification_deliveries')) return { rows: ledger.map(({ notification_id, token, status }) => ({ notification_id, token, status })) };
+    if (sql.includes('INSERT INTO push_notification_deliveries')) {
+      Object.assign(ledger[0], { ticket_id: params[3], status: params[4], ticket_error: params[5] });
+      return { rows: [] };
+    }
+    return { rows: [] };
+  };
+
+  // Simulate a new process: receipt recovery reads persisted rows, not module memory.
+  delete require.cache[require.resolve('../services/pushNotifications')];
+  const restartedPush = require('../services/pushNotifications');
+  const origErr = console.error; console.error = () => {};
+  try {
+    const receiptResult = await restartedPush.checkPendingReceipts();
+    assert.equal(receiptResult.failed, 1);
+    assert.equal(ledger[0].status, 'retryable');
+    await restartedPush.dispatchPendingPushes();
+  } finally { console.error = origErr; }
+  assert.equal(posts.length, 1);
+  assert.deepEqual(posts[0], [OLD]);
+  assert.equal(ledger[0].ticket_id, 'ticket-retry');
+  assert.equal(ledger[0].status, 'receipt_pending');
+});
+
+test('successful receipt finalizes the notification as pushed', async () => {
+  const ledger = [{ id: 'd-ok', notification_id: 'n-ok', token: NEW, platform: 'ios', ticket_id: 'ticket-ok', status: 'receipt_pending' }];
+  let finalized = false;
+  axios.post = async () => ({ data: { data: { 'ticket-ok': { status: 'ok' } } } });
+  handler = (sql, params) => {
+    if (sql.includes("WHERE status = 'receipt_pending'")) return { rows: ledger };
+    if (sql.includes('UPDATE push_notification_deliveries SET status')) {
+      Object.assign(ledger[0], { status: params[1], receipt_response: params[3] });
+      return { rows: [] };
+    }
+    if (sql.includes('UPDATE notifications n SET')) { finalized = true; return { rows: [] }; }
+    return { rows: [] };
+  };
+  const result = await push.checkPendingReceipts();
+  assert.equal(result.checked, 1);
+  assert.equal(ledger[0].status, 'delivered');
+  assert.equal(finalized, true);
 });
