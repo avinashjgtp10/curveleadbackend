@@ -3,21 +3,50 @@ const { isExpoToken, startPushTest, getPushTest } = require('../services/pushNot
 const { isSchemaError, migrationFor } = require('../utils/schemaErrors');
 const { NOTIFICATION_GROUPS, isNotificationEnabled, shouldSkipForLostLead } = require('../utils/notificationTypes');
 
-// GET /api/notifications - Get user's notifications
+// Notification history is stored in the database for good and is independent of push delivery: a push that expired
+// (TTL) or failed never removes or hides the row. A phone that was away for days or weeks reads what it missed from
+// here, page by page, so the list is no longer capped at the newest 50.
+const DEFAULT_PAGE = 50;
+const MAX_PAGE = 200;
+const CURSOR_PATTERN = /^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d{1,6})?)\|([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+
+// GET /api/notifications - the user's notifications, newest first.
+//   ?limit=N   page size (default 50, max 200)
+//   ?cursor=C  the `next_cursor` of the previous page; returns the next older page
+// Without parameters the answer is the same as before (newest 50) plus `has_more` / `next_cursor`.
 const getNotifications = async (req, res) => {
   try {
+    const requested = parseInt(req.query.limit, 10);
+    const limit = Number.isFinite(requested) ? Math.min(MAX_PAGE, Math.max(1, requested)) : DEFAULT_PAGE;
+    let cursor = null;
+    if (req.query.cursor !== undefined && req.query.cursor !== '') {
+      cursor = CURSOR_PATTERN.exec(String(req.query.cursor));
+      if (!cursor) return res.status(422).json({ error: 'Invalid cursor.' });
+    }
+    // The cursor carries created_at as the database's own text (full microsecond precision, no timezone round trip).
+    const params = [req.tenantId, req.user.id];
+    let after = '';
+    if (cursor) { params.push(cursor[1], cursor[2]); after = 'AND (created_at, id) < ($3::timestamp, $4::uuid)'; }
+    params.push(limit + 1);
     const result = await query(
-      `SELECT * FROM notifications WHERE tenant_id = $1 AND user_id = $2
-       ORDER BY created_at DESC LIMIT 50`,
-      [req.tenantId, req.user.id]
+      `SELECT *, created_at::text AS cursor_ts FROM notifications WHERE tenant_id = $1 AND user_id = $2 ${after}
+       ORDER BY created_at DESC, id DESC LIMIT $${params.length}`,
+      params
     );
+    const hasMore = result.rows.length > limit;
+    const page = result.rows.slice(0, limit);
+    const last = page[page.length - 1];
+    const notifications = page.map(({ cursor_ts, ...row }) => row);
 
     const unreadCount = await query(
       `SELECT COUNT(*) FROM notifications WHERE tenant_id = $1 AND user_id = $2 AND is_read = false`,
       [req.tenantId, req.user.id]
     );
 
-    res.json({ notifications: result.rows, unreadCount: parseInt(unreadCount.rows[0].count) });
+    res.json({
+      notifications, unreadCount: parseInt(unreadCount.rows[0].count),
+      has_more: hasMore, next_cursor: hasMore && last ? `${last.cursor_ts}|${last.id}` : null,
+    });
   } catch (error) { console.error('Get notifications error:', error); res.status(500).json({ error: 'Failed.' }); }
 };
 
