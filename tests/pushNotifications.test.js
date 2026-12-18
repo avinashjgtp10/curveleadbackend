@@ -89,7 +89,7 @@ test('dispatch retries failed devices and skips devices with an accepted ticket'
     if (sql.includes('FROM users')) return { rows: [{ id: 'u1', settings: {} }] };
     if (sql.includes('COUNT(*)')) return { rows: [] };
     if (sql.includes('SELECT token, user_id, platform FROM push_tokens')) return { rows: deviceRows };
-    if (sql.includes('SELECT notification_id, token, status, next_retry_at FROM push_notification_deliveries')) return { rows: ledger.map((d) => ({ notification_id: d.notification_id, token: d.token, status: d.status, next_retry_at: d.next_retry_at })) };
+    if (sql.includes('SELECT notification_id, token, status, next_retry_at, attempt_count FROM push_notification_deliveries')) return { rows: ledger.map((d) => ({ notification_id: d.notification_id, token: d.token, status: d.status, next_retry_at: d.next_retry_at, attempt_count: d.attempt_count })) };
     if (sql.includes('INSERT INTO push_notification_deliveries')) {
       const [notification_id, token, platform, ticket_id, status, ticket_error] = params;
       const old = ledger.find((d) => d.notification_id === notification_id && d.token === token);
@@ -186,4 +186,113 @@ test('successful receipt finalizes the notification as pushed', async () => {
   assert.equal(result.checked, 1);
   assert.equal(ledger[0].status, 'delivered');
   assert.equal(finalized, true);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Delivery safety: no token => never marked pushed, retries are capped, closed-out deliveries are recorded honestly.
+// ---------------------------------------------------------------------------------------------------------------------
+const silenced = async (fn) => { const orig = console.error; const origWarn = console.warn; console.error = () => {}; console.warn = () => {}; try { return await fn(); } finally { console.error = orig; console.warn = origWarn; } };
+const claimedRow = (id) => ({ id, user_id: 'u1', title: 'a', message: 'm', type: 'new_lead', reference_type: null, reference_id: null });
+
+test('claim query needs a registered Expo token, retries stop after the retry window, and nothing is claimed without one', async () => {
+  installExpo(); calls.length = 0; posts = []; handler = () => ({ rows: [] });
+  const sent = await push.dispatchPendingPushes();
+  assert.equal(sent, 0);
+  const claim = calls.find((c) => c.sql.includes('UPDATE notifications SET push_claimed_at'));
+  assert.match(claim.sql, /EXISTS \(\s*SELECT 1 FROM push_tokens pt WHERE pt\.user_id = notifications\.user_id/);
+  assert.match(claim.sql, /created_at > NOW\(\) - \(\$3 \|\| ' minutes'\)::interval AND EXISTS/, 'retries only inside the retry window');
+  assert.deepEqual(claim.params, ['15', 100, '60']);
+  assert.deepEqual(posts, []);
+});
+
+test('a claimed notification whose user has no usable token is released, never marked as pushed, and nothing is sent', async () => {
+  installExpo(); calls.length = 0; posts = [];
+  handler = (sql) => {
+    if (sql.includes('UPDATE notifications SET push_claimed_at')) return { rows: [claimedRow('n-notoken')] };
+    if (sql.includes('FROM users')) return { rows: [{ id: 'u1', settings: {} }] };
+    return { rows: [] }; // push_tokens: none
+  };
+  const sent = await silenced(() => push.dispatchPendingPushes());
+  assert.equal(sent, 0);
+  assert.deepEqual(posts, []);
+  assert.equal(calls.some((c) => /pushed_at = NOW\(\)/.test(c.sql)), false, 'no pushed_at = NOW() for a user without a token');
+  assert.equal(calls.some((c) => c.sql.includes('SET push_claimed_at = NULL')), true, 'the claim is released so a late registration still gets it');
+});
+
+test('messages carry a ttl so a phone that was offline does not get hour-old alerts', async () => {
+  installExpo(); calls.length = 0;
+  const bodies = []; const send = axios.post;
+  axios.post = async (url, body, ...rest) => { if (url.includes('/send')) bodies.push(body); return send(url, body, ...rest); };
+  handler = (sql) => {
+    if (sql.includes('UPDATE notifications SET push_claimed_at')) return { rows: [claimedRow('n-ttl')] };
+    if (sql.includes('FROM users')) return { rows: [{ id: 'u1', settings: {} }] };
+    if (sql.includes('SELECT token, user_id, platform FROM push_tokens')) return { rows: [{ token: NEW, user_id: 'u1', platform: 'android' }] };
+    return { rows: [] };
+  };
+  await silenced(() => push.dispatchPendingPushes());
+  assert.equal(bodies.length, 1);
+  assert.equal(bodies[0][0].ttl, 3600);
+  assert.equal(bodies[0][0].channelId, 'lead-alerts');
+  assert.equal(bodies[0][0].priority, 'high');
+});
+
+test('a device that keeps failing is given up on at the attempt cap, and its token is not deleted', async () => {
+  installExpo(); push._projectByToken.clear(); failProject = '@salonox-tech/app'; calls.length = 0;
+  const prior = [{ notification_id: 'n9', token: NEW, status: 'retryable', next_retry_at: new Date(Date.now() - 1000), attempt_count: 4 }];
+  const inserted = [];
+  handler = (sql, params) => {
+    if (sql.includes('UPDATE notifications SET push_claimed_at')) return { rows: [claimedRow('n9')] };
+    if (sql.includes('FROM users')) return { rows: [{ id: 'u1', settings: {} }] };
+    if (sql.includes('SELECT token, user_id, platform FROM push_tokens')) return { rows: [{ token: NEW, user_id: 'u1', platform: 'android' }] };
+    if (sql.includes('FROM push_notification_deliveries') && sql.includes('attempt_count')) return { rows: prior };
+    if (sql.includes('INSERT INTO push_notification_deliveries')) { inserted.push(params); return { rows: [] }; }
+    return { rows: [] };
+  };
+  try { await silenced(() => push.dispatchPendingPushes()); } finally { failProject = null; }
+  assert.equal(inserted.length, 1);
+  assert.equal(inserted[0][4], 'permanent_failure', '5th failed attempt is final');
+  assert.equal(calls.some((c) => c.sql.includes('DELETE FROM push_tokens')), false);
+});
+
+test('a first failure is still retried (not given up on)', async () => {
+  installExpo(); push._projectByToken.clear(); failProject = '@salonox-tech/app'; calls.length = 0;
+  const inserted = [];
+  handler = (sql, params) => {
+    if (sql.includes('UPDATE notifications SET push_claimed_at')) return { rows: [claimedRow('n10')] };
+    if (sql.includes('FROM users')) return { rows: [{ id: 'u1', settings: {} }] };
+    if (sql.includes('SELECT token, user_id, platform FROM push_tokens')) return { rows: [{ token: NEW, user_id: 'u1', platform: 'android' }] };
+    if (sql.includes('INSERT INTO push_notification_deliveries')) { inserted.push(params); return { rows: [] }; }
+    return { rows: [] };
+  };
+  try { await silenced(() => push.dispatchPendingPushes()); } finally { failProject = null; }
+  assert.equal(inserted[0][4], 'retryable');
+});
+
+test('receipts: credential errors retry only up to the cap, MessageTooBig is permanent, stale rows are closed out', async () => {
+  const ledger = [
+    { id: 'r1', notification_id: 'n1', token: OLD, platform: 'android', ticket_id: 't1', attempt_count: 1 },
+    { id: 'r2', notification_id: 'n2', token: OLD2, platform: 'android', ticket_id: 't2', attempt_count: 5 },
+    { id: 'r3', notification_id: 'n3', token: NEW, platform: 'android', ticket_id: 't3', attempt_count: 1 },
+  ];
+  axios.post = async () => ({ data: { data: {
+    t1: { status: 'error', message: 'x', details: { error: 'InvalidCredentials' } },
+    t2: { status: 'error', message: 'x', details: { error: 'InvalidCredentials' } },
+    t3: { status: 'error', message: 'x', details: { error: 'MessageTooBig' } },
+  } } });
+  const statusById = {}; const finalized = []; let expired = 0; calls.length = 0;
+  handler = (sql, params) => {
+    if (sql.includes("WHERE status = 'receipt_pending'")) return { rows: ledger };
+    if (sql.includes('UPDATE push_notification_deliveries SET status')) { statusById[params[0]] = params[1]; return { rows: [] }; }
+    if (sql.includes("receipt_error = 'ReceiptExpired'")) { expired += 1; return { rows: [{ notification_id: 'n-stale' }] }; }
+    if (sql.includes('UPDATE notifications n SET')) { finalized.push(...params[0]); return { rows: [] }; }
+    return { rows: [] };
+  };
+  const result = await silenced(() => push.checkPendingReceipts());
+  assert.deepEqual(statusById, { r1: 'retryable', r2: 'permanent_failure', r3: 'permanent_failure' });
+  assert.equal(result.failed, 3);
+  assert.equal(expired, 1, 'receipts older than 24h are closed out before polling');
+  assert.ok(finalized.includes('n-stale'));
+  assert.equal(calls.some((c) => c.sql.includes('DELETE FROM push_tokens')), false, 'only DeviceNotRegistered removes a token');
+  const update = calls.find((c) => c.sql.includes('UPDATE push_notification_deliveries SET status'));
+  assert.match(update.sql, /make_interval\(mins => LEAST\(60, power\(2, attempt_count\)::int\)\)/, 'receipt retries back off instead of a fixed minute');
 });
