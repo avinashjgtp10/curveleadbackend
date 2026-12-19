@@ -32,7 +32,7 @@ const getFinance = async (req, res) => {
   try {
     if (!UUID.test(req.params.id)) return bad(res, 'Invalid lead id.');
     if (!(await canSeeLead(req, req.params.id))) return bad(res, 'Lead not found.', 404);
-    const data = await ledger.getLeadFinance({ tenantId: req.tenantId, leadId: req.params.id });
+    const data = await ledger.getLeadFinance({ tenantId: req.tenantId, leadId: req.params.id, includeHidden: req.query.include_hidden === '1' || req.query.include_hidden === 'true' });
     // The screen needs to know whether to offer the write actions (the server enforces it either way).
     res.json({ ...data, can_manage: await hasPermission(req.user, 'finance.manage') });
   } catch (e) { fail(res, e); }
@@ -74,6 +74,10 @@ const reversePayment = onPayment(async (base, b, req) => {
 const completePayment = onPayment(async (base, b) => ledger.complete({ ...base, paidOn: b.paid_on, reason: b.reason }));
 const cancelPayment = onPayment(async (base, b) => ledger.cancel({ ...base, reason: b.reason }));
 const correctPayment = onPayment(async (base, b, req) => ledger.correct({ ...base, amount: b.amount, reason: b.reason, paidOn: b.paid_on, method: b.method, reference: b.reference, notes: b.notes, idempotencyKey: keyFrom(req) }));
+// Take a wrongly recorded entry (fully reversed, or cancelled/failed) out of the list, or put it back. Nothing is deleted.
+const hidePayment = onPayment(async (base, b) => ledger.hideEntry({ ...base, reason: b.reason }));
+const voidPayment = onPayment(async (base, b, req) => ledger.voidEntry({ ...base, reason: b.reason, idempotencyKey: keyFrom(req) }));
+const restorePayment = onPayment(async (base, b) => ledger.restoreEntry({ ...base, reason: b.reason }));
 const amendPayment = onPayment(async (base, b) => ledger.amendDetails({ ...base, reason: b.reason,
   patch: { paidOn: b.paid_on, paidOnBasis: b.paid_on_basis, method: b.method, reference: b.reference, notes: b.notes } }));
 
@@ -98,4 +102,4 @@ const audit = async (req, res) => {
   } catch (e) { fail(res, e); }
 };
 
-module.exports = { adjustBooking, getFinance, createPayment, refundPayment, reversePayment, completePayment, cancelPayment, correctPayment, amendPayment, audit };
+module.exports = { adjustBooking, getFinance, createPayment, refundPayment, reversePayment, completePayment, cancelPayment, correctPayment, amendPayment, hidePayment, restorePayment, voidPayment, audit };
